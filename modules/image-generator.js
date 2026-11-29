@@ -1,4 +1,4 @@
-/* 双引擎生图：仅通过宿主桥接访问渠道、会话与持久化。 */
+/* 在线与 ComfyUI 生图：仅通过宿主桥接访问渠道、会话与持久化。 */
 (function () {
   'use strict';
   var bridge = window.MyChat;
@@ -34,11 +34,19 @@
   function uid() { return Date.now().toString(36) + '_' + Math.random().toString(36).slice(2); }
   function normalize(raw) {
     var c = raw && typeof raw === 'object' ? raw : {}, active = bridge.getActiveTarget(), providers = bridge.getProviders();
+    var workflows = Array.isArray(c.comfyuiWorkflows) ? c.comfyuiWorkflows.filter(function (p) { return p && typeof p === 'object' && !Array.isArray(p); }).map(function (p) {
+      return {id:String(p.id || 'wf_' + uid()), name:String(p.name || '').trim() || '未命名工作流', negPrompt:String(p.negPrompt || ''), workflowJson:String(p.workflowJson || '')};
+    }) : [];
+    var activeWorkflowId = typeof c.comfyuiActiveWorkflowId === 'string' ? c.comfyuiActiveWorkflowId : '';
+    if (!workflows.some(function (p) { return p.id === activeWorkflowId; })) activeWorkflowId = (workflows[0] || {}).id || '';
     return {
       mode:['off','direct','companion'].includes(c.mode) ? c.mode : 'off',
       providerId:typeof c.providerId === 'string' && c.providerId ? c.providerId : active.providerId || (providers[0] && providers[0].id) || '',
       model:typeof c.model === 'string' ? c.model : '',
-      endpointType:c.endpointType === 'chat_completions' ? 'chat_completions' : 'images_generations',
+      endpointType:['chat_completions','comfyui'].includes(c.endpointType) ? c.endpointType : 'images_generations',
+      comfyuiBaseUrl:(typeof c.comfyuiBaseUrl === 'string' ? c.comfyuiBaseUrl : 'http://127.0.0.1:8188').trim().replace(/\/+$/, ''),
+      comfyuiWorkflows:workflows,
+      comfyuiActiveWorkflowId:activeWorkflowId,
       size:SIZES.some(function (x) { return x[0] === c.size; }) ? c.size : '1024x576',
       summarizerEnabled:c.summarizerEnabled !== false,
       summarizerUseMainModel:c.summarizerUseMainModel !== false,
@@ -185,12 +193,96 @@
       }
     } finally { if (objectUrl) URL.revokeObjectURL(objectUrl); }
   }
+  async function generateViaComfyUI(finalPrompt, cfg, size, signal) {
+    var baseUrl = cfg.comfyuiBaseUrl;
+    if (!baseUrl) throw new Error('请填写 ComfyUI 服务地址');
+    if (!/^https?:\/\//i.test(baseUrl)) throw new Error('ComfyUI 服务地址无效');
+    var activeWf = cfg.comfyuiWorkflows.find(function (p) { return p.id === cfg.comfyuiActiveWorkflowId; });
+    if (!activeWf) throw new Error('请选择 ComfyUI 工作流');
+    if (!activeWf.workflowJson.trim()) throw new Error('请填写工作流 JSON');
+    var dimensions = /^(\d+)x(\d+)$/.exec(String(size)), width = dimensions ? Number(dimensions[1]) : 1024, height = dimensions ? Number(dimensions[2]) : 576;
+    if (!Number.isSafeInteger(width) || width <= 0 || !Number.isSafeInteger(height) || height <= 0) { width = 1024; height = 576; }
+    var seed = Math.floor(Math.random() * 4294967295);
+    var escapeJsonStr = (s) => JSON.stringify(String(s || '')).slice(1, -1);
+    var parsedWorkflow;
+    try {
+      parsedWorkflow = JSON.parse(activeWf.workflowJson
+        .replace(/%PROMPT%/g, function () { return escapeJsonStr(finalPrompt); })
+        .replace(/%NEG_PROMPT%/g, function () { return escapeJsonStr(activeWf.negPrompt || ''); })
+        .replace(/"%SEED%"|%SEED%/g, String(seed))
+        .replace(/"%WIDTH%"|%WIDTH%/g, String(width))
+        .replace(/"%HEIGHT%"|%HEIGHT%/g, String(height)));
+    } catch (err) { throw new Error('工作流 JSON 格式无效，请检查是否导出为 API 格式'); }
+    function checkAbort() { if (signal && signal.aborted) throw new DOMException('已取消', 'AbortError'); }
+    checkAbort();
+    var response = await fetch(baseUrl + '/prompt', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({prompt:parsedWorkflow, client_id:'mychat_' + Date.now()}), signal:signal});
+    if (!response.ok) throw new Error('ComfyUI 提交失败（' + response.status + '）');
+    var submitted = await response.json(), promptId = submitted.prompt_id;
+    if (!promptId) throw new Error('ComfyUI 未返回任务 ID');
+    // 超时计时同时覆盖轮询请求与等待；用户中断始终保留 AbortError。
+    var deadline = Date.now() + 180000, pollController = new AbortController(), timedOut = false;
+    function abortPoll() { pollController.abort(); }
+    if (signal) signal.addEventListener('abort', abortPoll, {once:true});
+    var timeout = setTimeout(function () { timedOut = true; pollController.abort(); }, 180000), image;
+    try {
+      while (!image) {
+        checkAbort();
+        if (Date.now() >= deadline) throw new Error('ComfyUI 生图超时，请稍后重试');
+        await new Promise(function (resolve, reject) {
+          var timer;
+          function cancel() { clearTimeout(timer); pollController.signal.removeEventListener('abort', cancel); reject(new DOMException('已取消', 'AbortError')); }
+          if (pollController.signal.aborted) { cancel(); return; }
+          pollController.signal.addEventListener('abort', cancel, {once:true});
+          timer = setTimeout(function () { pollController.signal.removeEventListener('abort', cancel); resolve(); }, 1000);
+        });
+        checkAbort();
+        var historyResponse = await fetch(baseUrl + '/history/' + encodeURIComponent(promptId), {signal:pollController.signal});
+        if (!historyResponse.ok) throw new Error('ComfyUI 查询失败（' + historyResponse.status + '）');
+        var historyData = await historyResponse.json(), entry = historyData[promptId], outputs = entry && entry.outputs;
+        if (outputs) Object.keys(outputs).some(function (key) {
+          var images = outputs[key] && outputs[key].images;
+          if (Array.isArray(images) && images.length) { image = images[0]; return true; }
+          return false;
+        });
+      }
+    } catch (err) {
+      checkAbort();
+      if (timedOut) throw new Error('ComfyUI 生图超时，请稍后重试');
+      throw err;
+    } finally { clearTimeout(timeout); if (signal) signal.removeEventListener('abort', abortPoll); }
+    checkAbort();
+    if (!image.filename) throw new Error('ComfyUI 未返回图片文件名');
+    var viewUrl = baseUrl + '/view?filename=' + encodeURIComponent(image.filename) + '&subfolder=' + encodeURIComponent(image.subfolder || '') + '&type=' + encodeURIComponent(image.type || 'output');
+    var viewResponse = await fetch(viewUrl, {signal:signal});
+    if (!viewResponse.ok) throw new Error('ComfyUI 图片下载失败（' + viewResponse.status + '）');
+    var blob = await viewResponse.blob();
+    checkAbort();
+    var dataUrl = await new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      function cleanup() { if (signal) signal.removeEventListener('abort', cancel); }
+      function cancel() { cleanup(); reader.abort(); reject(new DOMException('已取消', 'AbortError')); }
+      reader.onload = function () { cleanup(); resolve(reader.result); };
+      reader.onerror = function () { cleanup(); reject(new Error('ComfyUI 图片读取失败')); };
+      reader.onabort = function () { cleanup(); reject(new DOMException('已取消', 'AbortError')); };
+      if (signal && signal.aborted) { cancel(); return; }
+      if (signal) signal.addEventListener('abort', cancel, {once:true});
+      try { reader.readAsDataURL(blob); } catch (err) { cleanup(); reject(err); }
+    });
+    checkAbort();
+    return persistImage(dataUrl, signal);
+  }
   async function generateImage(rawPrompt, options) {
     var opts = options || {}, c = normalize(opts.config || config);
+    var size = opts.size || c.size, finalPrompt = buildFinalImagePrompt(rawPrompt, Object.assign({}, opts, {config:c}));
+    if (c.endpointType === 'comfyui') {
+      var comfyDataUrl = await generateViaComfyUI(finalPrompt, c, size, opts.signal);
+      if (opts.signal && opts.signal.aborted) throw new DOMException('已取消', 'AbortError');
+      return {id:opts.id || 'manual_' + uid(), prompt:String(rawPrompt), finalPrompt:finalPrompt, size:size, dataUrl:comfyDataUrl, timestamp:Date.now()};
+    }
     var provider = bridge.getProviders().find(function (p) { return p.id === c.providerId; });
     if (!provider) throw new Error('请选择生图渠道');
     if (!c.model.trim()) throw new Error('请填写生图模型');
-    var size = opts.size || c.size, finalPrompt = buildFinalImagePrompt(rawPrompt, Object.assign({}, opts, {config:c}));
     var body = c.endpointType === 'images_generations' ? {model:c.model, prompt:finalPrompt, size:size, n:1, response_format:'b64_json'} : {
       model:c.model, stream:false, messages:[{role:'user', content:'请生成一张图片，画幅 ' + size + '。返回图片或图片链接，不要解释。\n' + finalPrompt}]
     };
@@ -413,9 +505,78 @@
     var models = document.createElement('datalist'); models.id = 'image-gen-models';
     function updateModels() { models.replaceChildren(); var p = providers.find(function (x) { return x.id === config.providerId; }); (p && p.models || []).forEach(function (m) { var o = document.createElement('option'); o.value = typeof m === 'string' ? m : m.id; models.appendChild(o); }); }
     var choices = providers.map(function (p) { return [p.id, p.name]; }); if (!choices.some(function (p) { return p[0] === config.providerId; })) choices.unshift([config.providerId, '选择渠道']);
-    field(grid, '生图渠道', select(choices, config.providerId, function (v) { config.providerId = v; persist(); updateModels(); }));
+    var providerSelect = field(grid, '生图渠道', select(choices, config.providerId, function (v) { config.providerId = v; persist(); updateModels(); }));
     field(grid, '生图模型', model); grid.appendChild(models); updateModels();
-    field(grid, '接口协议', select([['images_generations','专用生图端点'],['chat_completions','聊天生图端点']], config.endpointType, function (v) { config.endpointType = v; persist(); }), 'endpoint');
+    field(grid, '接口协议', select([['images_generations','专用生图端点'],['chat_completions','聊天生图端点'],['comfyui','ComfyUI (本地)']], config.endpointType, function (v) { config.endpointType = v; persist(); updateEndpointFields(); }), 'endpoint');
+    var comfySection = section(grid, 'ComfyUI 本地设置'), addressRow = document.createElement('div'); addressRow.className = 'image-gen-style-tools';
+    var address = document.createElement('input'); address.type = 'text'; address.value = config.comfyuiBaseUrl; address.setAttribute('aria-label', 'ComfyUI 服务地址'); address.style.minWidth = '0'; address.style.flex = '1';
+    address.oninput = function () { config.comfyuiBaseUrl = address.value.trim().replace(/\/+$/, ''); persist(); };
+    var testConnection = button('测试连接', 'check', async function () {
+      testConnection.disabled = true;
+      var controller = new AbortController(), timer = setTimeout(function () { controller.abort(); }, 10000);
+      try {
+        var response = await fetch(config.comfyuiBaseUrl + '/system_stats', {signal:controller.signal});
+        if (response.status !== 200) throw new Error('连接失败');
+        bridge.showToast('ComfyUI 连接成功');
+      } catch (err) { bridge.showToast('连接失败，请确认 ComfyUI 已启动且添加了 --enable-cors-header * 参数'); }
+      finally { clearTimeout(timer); testConnection.disabled = false; }
+    });
+    addressRow.append(address, testConnection); field(comfySection, '服务地址', addressRow);
+    var workflowWrap = document.createElement('div'); workflowWrap.className = 'image-gen-summary-body'; comfySection.appendChild(workflowWrap);
+    var importFile = document.createElement('input'); importFile.type = 'file'; importFile.accept = '.json'; importFile.hidden = true; comfySection.appendChild(importFile);
+    function addComfyWorkflow(name, workflowJson) {
+      var wf = {id:'wf_' + uid(), name:name, negPrompt:'', workflowJson:workflowJson};
+      config.comfyuiWorkflows.push(wf); config.comfyuiActiveWorkflowId = wf.id; persist(); drawComfyWorkflows();
+    }
+    importFile.onchange = async function () {
+      var file = importFile.files && importFile.files[0], sourceConfig = config; importFile.value = '';
+      if (!file) return;
+      try {
+        var content = await file.text();
+        if (config !== sourceConfig || !el.isConnected) return;
+        addComfyWorkflow(file.name.replace(/\.json$/i, '') || '未命名工作流', content);
+      } catch (err) { bridge.showToast('工作流导入失败'); }
+    };
+    function drawComfyWorkflows() {
+      workflowWrap.replaceChildren();
+      var tools = document.createElement('div'); tools.className = 'image-gen-style-tools'; tools.style.flexWrap = 'wrap';
+      var switcher = select(config.comfyuiWorkflows.map(function (p) { return [p.id, p.name]; }), config.comfyuiActiveWorkflowId, function (v) { config.comfyuiActiveWorkflowId = v; persist(); drawComfyWorkflows(); });
+      switcher.setAttribute('aria-label', '工作流预设'); switcher.style.minWidth = '0'; switcher.style.flex = '1';
+      var remove = button('删除工作流', 'remove', async function () {
+        var id = config.comfyuiActiveWorkflowId, sourceConfig = config;
+        if (!id || !window.showAppConfirm || !await window.showAppConfirm('删除此工作流？', {title:'确认删除', danger:true})) return;
+        if (config !== sourceConfig || !el.isConnected || !config.comfyuiWorkflows.some(function (p) { return p.id === id; })) return;
+        config.comfyuiWorkflows = config.comfyuiWorkflows.filter(function (p) { return p.id !== id; });
+        if (config.comfyuiActiveWorkflowId === id) config.comfyuiActiveWorkflowId = (config.comfyuiWorkflows[0] || {}).id || '';
+        persist(); drawComfyWorkflows();
+      });
+      remove.disabled = !config.comfyuiWorkflows.length;
+      tools.append(switcher, button('新增工作流', 'add', function () { addComfyWorkflow('新工作流', ''); }), button('导入 .json', 'download', function () { importFile.click(); }), remove);
+      field(workflowWrap, '工作流预设', tools);
+      var selected = config.comfyuiWorkflows.find(function (p) { return p.id === config.comfyuiActiveWorkflowId; });
+      if (!selected) return;
+      var name = document.createElement('input'); name.value = selected.name;
+      name.oninput = function () {
+        selected.name = name.value.trim() || '未命名工作流'; persist();
+        // 只重绘下拉项名称，避免实时编辑时丢失焦点与光标。
+        Array.from(switcher.options).forEach(function (option) { if (option.value === selected.id) option.textContent = selected.name; });
+      };
+      name.onchange = function () { name.value = selected.name; }; field(workflowWrap, '工作流名称', name);
+      var negative = document.createElement('input'); negative.value = selected.negPrompt; negative.placeholder = '选填';
+      negative.oninput = function () { selected.negPrompt = negative.value; persist(); }; field(workflowWrap, '默认负面词', negative);
+      var json = textarea(selected.workflowJson, 8, function (v) { selected.workflowJson = v; persist(); }); json.oninput = json.onchange;
+      json.style.fontFamily = 'monospace'; field(workflowWrap, 'API 工作流 JSON', json);
+      var hint = document.createElement('div'); hint.className = 'field-hint';
+      hint.textContent = '在 ComfyUI 开启开发者模式后点击「保存(API格式)」导出。支持占位符：%PROMPT%（正面词）、%NEG_PROMPT%（负面词）、%SEED%（随机种子）、%WIDTH%（宽）、%HEIGHT%（高）。';
+      workflowWrap.appendChild(hint);
+    }
+    function updateEndpointFields() {
+      var local = config.endpointType === 'comfyui';
+      providerSelect.parentElement.hidden = local; model.parentElement.hidden = local; comfySection.hidden = !local;
+      // 显式 display 防止旧布局样式覆盖 hidden 属性。
+      providerSelect.parentElement.style.display = local ? 'none' : ''; model.parentElement.style.display = local ? 'none' : ''; comfySection.style.display = local ? '' : 'none';
+    }
+    drawComfyWorkflows(); updateEndpointFields();
     field(grid, '画幅比例', select(SIZES, config.size, function (v) { config.size = v; persist(); }));
     var summary = section(grid,'画面构图提炼 AI','summarizer');
     toggle(summary,'启用构图提炼 AI',config.summarizerEnabled,function (v) { config.summarizerEnabled = v; persist(); summaryBody.hidden = !v; });
