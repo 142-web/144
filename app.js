@@ -5422,6 +5422,8 @@
       renderUserBubble(bubble, msg);
     } else {
       renderAssistantBubble(bubble, msg, false);
+      var displayedResponse = Array.isArray(msg.swipes) && msg.swipes.length ? msg.swipes[normalizeSwipeIndex(msg)] : msg;
+      renderAgentToolTraces(bubble, agentToolTraces.get(displayedResponse));
       if (msg.generationError) bubble.appendChild(buildGenerationError(msg.generationError, session, getActiveSubChatId(session), session.messages, msg));
     }
 
@@ -5869,6 +5871,33 @@
     bubble._nativeCot = nativeCot;
     bubble._tagCot = tagCot;
     bubble._mdBody = mdBody;
+  }
+
+  // 工具过程仅存内存，按回复分支关联，不进入会话、正文渲染管道或云同步。
+  var agentToolTraces = new WeakMap();
+  function renderAgentToolTraces(bubble, records) {
+    if (!records || !records.length) return;
+    var group = bubble._agentToolTraces;
+    if (!group || group.parentNode !== bubble) {
+      group = bubble._agentToolTraces = document.createElement('div');
+      group.className = 'agent-tool-traces';
+      var cot = bubble._nativeCot;
+      bubble.insertBefore(group, cot && cot.parentNode === bubble ? cot : bubble.firstChild);
+    }
+    records.slice(group.childElementCount).forEach(function (record) {
+      var details = document.createElement('details');
+      details.className = 'agent-tool-trace';
+      var summary = document.createElement('summary');
+      summary.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><path d="m6 4 4 4-4 4" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+      var label = document.createElement('span');
+      label.textContent = '已调用 ' + record.name + '（' + record.args.replace(/\s+/g, ' ') + '）';
+      label.title = label.textContent;
+      summary.appendChild(label);
+      var preview = document.createElement('pre');
+      preview.textContent = '参数：' + record.args + '\n返回：' + record.result;
+      details.append(summary, preview);
+      group.appendChild(details);
+    });
   }
 
   // 仅在克隆上排除非正文节点，原有样式不能因空正文检测而丢失。
@@ -10670,6 +10699,7 @@
     pendingReplyRuns.set(key, run);
     var policy = runPipeline('replyPolicy', {}, { session: session, subChatId: subId, key: key });
     var attempt = async function (signal, previous) {
+      if (lastResult.agentPaused) return;
       if (run.cancelled || getSession(session.id) !== session || getSubChatMessages(session, subId) !== messages ||
           (sourceUser && messages[opts.cutoffUserIndex] !== sourceUser)) {
         lastResult = { error: 'GENERATION_CANCELLED', content: '', msg: null, aborted: true };
@@ -10765,6 +10795,23 @@
       .replace(/<\/?(?:r(?:e(?:c(?:a(?:l(?:l\b[^>]*)?)?)?)?)?)?$/i, '');
   }
 
+  function collectAgentToolCalls(calls, fragments, full) {
+    if (!Array.isArray(fragments)) return;
+    fragments.forEach(function (fragment, position) {
+      if (!fragment) return;
+      var index = full ? position : fragment.index;
+      if (!Number.isSafeInteger(index) || index < 0) return;
+      var tc = calls.get(index) || { id: '', type: '', function: { name: '', arguments: '' } };
+      ['id', 'type'].forEach(function (key) {
+        if (typeof fragment[key] === 'string') tc[key] += fragment[key];
+      });
+      if (fragment.function) ['name', 'arguments'].forEach(function (key) {
+        if (typeof fragment.function[key] === 'string') tc.function[key] += fragment.function[key];
+      });
+      calls.set(index, tc);
+    });
+  }
+
   async function requestAssistantAttempt(session, options) {
     var opts = options && typeof options === 'object' ? options : {};
     var targetSession = session;
@@ -10794,6 +10841,18 @@
 
     // 精确读取冻结目标子对话，后台生成不跟随界面切换。
     var targetSubChat = (session.subChats || []).find(function (sub) { return sub.id === targetSubChatId; });
+    // 原生协议适配器尚不转换工具消息；普通对话仍沿用其原有路径。
+    var agent = activeProvider.apiType === 'anthropic' || activeProvider.apiType === 'gemini' ? null : window.MyChatAgent;
+    var agentMode = agent && agent.getMode();
+    var agentContext = agentMode && agentMode.toLowerCase() !== 'normal' && targetSubChat &&
+      window.MyChat.getActiveSubChatForAgent() === targetSubChat
+      ? { owner: targetSubChat, mode: agentMode, signal: task.controller.signal } : null;
+    var agentStepLimit = agent && Number.isSafeInteger(agent.maxSteps) && agent.maxSteps > 0 ? agent.maxSteps : 12;
+    var agentStepCount = 0, consecutiveToolErrors = 0, agentForceSummary = false;
+    var agentMessages = [], toolTraceRecords = [];
+    var canUseAgent = function () {
+      return !!agentContext && window.MyChat.getActiveSubChatForAgent() === targetSubChat && agent.getMode() === agentMode;
+    };
     var params = getSessionParams(session, targetSubChat);
     // 安全阀只受全局设置控制，新老子对话均忽略历史副本中的次数。
     params.antiTruncateMaxRetries = getGlobalChatParams().antiTruncateMaxRetries;
@@ -11055,13 +11114,26 @@
 
       var res;
 
+      var roundOffersTools = false;
       // 组装请求体：数值参数仅在用户填写时下发，留空绝不发送该字段
       var buildRequestBody = function (withUsage) {
-        var body = {
-          model: activeModel.id,
-          messages: window.MyChatAttachments ? window.MyChatAttachments.toWire(requestMessages, targetMessages, {provider:activeProvider, model:activeModel}) : requestMessages,
-          stream: isStreamMode
-        };
+        var wireMessages = requestMessages;
+        if (window.MyChatAttachments) {
+          // 协议消息是原样回传的数据，不允许附件占位符重写工具结果。
+          var attachmentInput = requestMessages.map(function (msg) {
+            return msg.role === 'tool' || msg.tool_calls ? { role: msg.role, content: null } : msg;
+          });
+          wireMessages = window.MyChatAttachments.toWire(attachmentInput, targetMessages, {provider:activeProvider, model:activeModel})
+            .map(function (msg, index) {
+              return attachmentInput[index] === requestMessages[index] ? msg : requestMessages[index];
+            });
+        }
+        var body = { model: activeModel.id, messages: wireMessages, stream: isStreamMode };
+        roundOffersTools = canUseAgent() && !agentForceSummary && retryCount === 0;
+        if (roundOffersTools) {
+          body.tools = agent.getToolsSchema();
+          body.tool_choice = 'auto';
+        }
 
         if (params.temperature !== null) {
           body.temperature = Number(params.temperature);
@@ -11106,6 +11178,8 @@
       // 接力共用同一载体、通道锁与中止信号。
       while (true) {
       var roundBase = stripAntiTruncateTag(accumulatedRawText);
+      var roundBaseReasoning = reasoning;
+      var roundToolFragments = new Map();
       var roundRawText = '';
       var roundText = '';
       var roundError = null;
@@ -11174,6 +11248,8 @@
           );
         }
 
+        var fullChoice = json.choices && json.choices[0];
+        collectAgentToolCalls(roundToolFragments, fullChoice && fullChoice.message && fullChoice.message.tool_calls, true);
         roundRawText = extractFullContent(json);
         roundText = retryCount > 0 ? stripContinuationLeadingThinking(roundRawText) : roundRawText;
         answer = accumulatedRawText = roundBase + roundText;
@@ -11188,13 +11264,9 @@
           nonStreamTimer = null;
         }
 
-        if (!answer && !reasoning) {
-          throw new Error('接口未返回任何文本内容，请检查【设置】中的模型名称是否正确。');
-        }
-
         bubble.classList.remove('streaming');
 
-        if (!shouldHoldV4Recall(answer)) {
+        if (!roundToolFragments.size && (answer || reasoning) && !shouldHoldV4Recall(answer)) {
         task.waitText = '';
         // 非流式整体返回时同步写入会话数据（按保留设置回显预输入）
         var fullParsed = setAssistantResponse(responseMsg, cleanV4Recall(stripAntiTruncateTag(stripChatTitle(answer))), reasoning);
@@ -11260,6 +11332,7 @@
           if (choice) {
             if (choice.finish_reason != null) lastFinishReason = choice.finish_reason;
             var delta = choice.delta || choice.message || null;
+            if (delta) collectAgentToolCalls(roundToolFragments, delta.tool_calls, !choice.delta);
 
             // 思维链字段：DeepSeek-R1 等官方接口使用 reasoning_content
             if (delta) {
@@ -11290,7 +11363,21 @@
               answer = accumulatedRawText = roundBase + roundText;
             }
 
-            if (shouldHoldV4Recall(answer)) return false;
+            if (roundToolFragments.size || shouldHoldV4Recall(answer)) return false;
+            // 工具轮可能先输出正文：仅预览，分类完成前不把这些片段写进会话。
+            if (roundOffersTools) {
+              var provisional = {};
+              var provisionalParsed = setAssistantResponse(provisional, cleanV4Recall(stripAntiTruncateTag(stripChatTitle(answer))), reasoning);
+              if (!provisionalParsed.inThink) provisional.content = withPrefill(provisional.content);
+              task.waitText = '';
+              task.latestRender = provisional;
+              if (isCurrentSession(targetSession, targetSubChatId) && task.isViewingTarget() && bubble.isConnected) {
+                scheduleAssistantRender(bubble, provisional, function () {
+                  return !keepScroll && task.isViewingTarget() && isCurrentSession(targetSession, targetSubChatId);
+                });
+              }
+              return false;
+            }
             if (v4RecallEnabled && v4RecallDepth > 0 && task.waitText && !cleanV4Recall(stripMemoryV4LeadingThinking(answer)).trim()) return false;
             task.waitText = '';
             // 关键：流式进行中就把最新内容与时间戳同步写入 localStorage
@@ -11347,10 +11434,92 @@
         }
 
         bubble.classList.remove('streaming');
-
-        if (!answer && !reasoning) {
-          throw new Error('接口未返回任何文本内容，请检查【设置】中的模型名称是否正确。');
+      }
+      if (task.controller.signal.aborted && roundToolFragments.size) {
+        answer = accumulatedRawText = roundBase;
+        reasoning = roundBaseReasoning;
+        throw new Error('请求已中止');
+      }
+      var roundToolCalls = Array.from(roundToolFragments.keys()).sort(function (a, b) { return a - b; })
+        .map(function (index) { return roundToolFragments.get(index); });
+      if (roundToolCalls.length) {
+        var callIds = new Set();
+        var validCalls = roundToolCalls.every(function (tc) {
+          if (!tc.id.trim() || tc.type !== 'function' || !tc.function.name.trim() || callIds.has(tc.id)) return false;
+          callIds.add(tc.id);
+          return true;
+        });
+        if (roundOffersTools || (agentContext && (!answer || !validCalls))) {
+          answer = accumulatedRawText = roundBase;
+          reasoning = roundBaseReasoning;
+          if (roundError) throw roundError;
+          if (!validCalls) throw new Error('工具调用格式无效');
+          if (!roundOffersTools || !canUseAgent()) throw new Error('当前请求不允许调用工具');
+          if (debug && traceId) {
+            debug.finish(traceId, {status:'success', response:{rawText:roundRawText, wireText:debugRawText,
+              parsedData:{content:roundRawText, tool_calls:roundToolCalls}, httpStatus:res.status, validationResult:{valid:true}}});
+            traceId = '';
+          }
+          debugRawText = '';
+          debugParsed = usageInfo = null;
+          task.waitText = '';
+          task.latestRender = {content:'正在调用工具…'};
+          bubble._latestRender = task.latestRender;
+          if (isCurrentSession(targetSession, targetSubChatId) && task.isViewingTarget() && bubble.isConnected) {
+            renderAssistantBubble(bubble, task.latestRender, false);
+          }
+          var assistantToolMessage = { role: 'assistant', content: roundRawText || null, tool_calls: roundToolCalls };
+          requestMessages = requestMessages.concat(assistantToolMessage);
+          agentMessages.push(assistantToolMessage);
+          for (var tc of roundToolCalls) {
+            if (task.controller.signal.aborted) throw new Error('请求已中止');
+            var fnName = tc.function.name;
+            var resultString = '已达步数上限，未执行';
+            if (agentStepCount < agentStepLimit) {
+              if (!canUseAgent()) throw new Error('工具上下文已变更');
+              agentStepCount++;
+              try {
+                var parsedArgs;
+                try { parsedArgs = JSON.parse(tc.function.arguments); }
+                catch (_) { throw new Error('工具参数不是有效的 JSON'); }
+                if (!parsedArgs || typeof parsedArgs !== 'object' || Array.isArray(parsedArgs)) throw new Error('工具参数必须是对象');
+                var toolResult = await agent.execute(fnName, parsedArgs, agentContext);
+                if (!toolResult || !toolResult.ok) throw new Error(toolResult && toolResult.message || '工具执行失败');
+                resultString = typeof toolResult.data === 'string' ? toolResult.data : JSON.stringify(toolResult.data) || '';
+                consecutiveToolErrors = 0;
+              } catch (toolError) {
+                consecutiveToolErrors++;
+                resultString = '工具错误：' + (toolError && toolError.message || '工具执行失败');
+              }
+              if (task.controller.signal.aborted) throw new Error('请求已中止');
+              if (!canUseAgent()) throw new Error('工具上下文已变更');
+              var preview = function (text, limit) { return text.length > limit ? text.slice(0, limit) + '…' : text; };
+              toolTraceRecords.push({name:preview(fnName, 64), args:preview(tc.function.arguments, 640), result:preview(resultString, 1600)});
+              agentToolTraces.set(responseMsg, toolTraceRecords);
+              if (task.isViewingTarget()) renderAgentToolTraces(bubble, toolTraceRecords);
+            }
+            var toolMessage = { role: 'tool', tool_call_id: tc.id, name: fnName, content: resultString };
+            requestMessages.push(toolMessage);
+            agentMessages.push(toolMessage);
+            if (consecutiveToolErrors >= 3) {
+              task.agentPaused = true;
+              throw new Error('工具连续报错，已暂停');
+            }
+          }
+          if (agentStepCount >= agentStepLimit) {
+            agentForceSummary = true;
+            var summaryInstruction = { role: 'system', content: '已达到最大工具调用步数，请立即基于已获取的信息直接总结回答，禁止再调用工具' };
+            requestMessages.push(summaryInstruction);
+            agentMessages.push(summaryInstruction);
+          }
+          originalRequestMessages = requestMessages.slice();
+          if (isStreamMode && task.isViewingTarget()) bubble.classList.add('streaming');
+          continue;
         }
+      }
+      if (!answer && !reasoning) {
+        if (roundError && roundOffersTools) throw roundError;
+        throw new Error('接口未返回任何文本内容，请检查【设置】中的模型名称是否正确。');
       }
       // 通道 2 优先于续写与起名：丢弃中间回复，在同一锁、气泡和 signal 上只钻取一次。
       var v4RequestedIds = v4RecallEnabled && v4RecallDepth === 0 ? extractMemoryV4RecallIds(answer) : [];
@@ -11374,7 +11543,7 @@
         var v4History = targetMessages.slice(0, targetMessages.indexOf(assistantMsg));
         assembled = assembleRequestContext(session, v4History, params, cutoffUserIndex, summarizedFloorCursor, preparedPreset, retrievalTriggers, retrievalBookId, targetSubChatId, autoTitleTarget,
           {extraRecallIds:v4ExtraRecallIds, forbidFurtherRecall:v4RecallDepth > 0});
-        requestMessages = assembled.apiMessages;
+        requestMessages = assembled.apiMessages.concat(agentMessages);
         originalRequestMessages = requestMessages.slice();
         prefillPrefix = assembled.prefillPrefix;
         triggeredEntryNames = assembled.triggeredEntryNames;
@@ -11654,7 +11823,10 @@
         task.latestRender = assistantMsg;
         task.waitText = '';
         renderMessages({keepScroll:keepScroll});
-        if (task.showStandaloneError) appendError(task.error, keepScroll, targetSession, targetSubChatId, targetMessages, cutoffUserIndex);
+        if (task.showStandaloneError) {
+          var errorBubble = appendError(task.error, keepScroll, targetSession, targetSubChatId, targetMessages, cutoffUserIndex);
+          if (errorBubble) renderAgentToolTraces(errorBubble, toolTraceRecords);
+        }
       }
     }
     } finally {
@@ -11670,7 +11842,7 @@
     if (!task.error && !task.controller.signal.aborted && window.MyChatImageGenerator) {
       void window.MyChatImageGenerator.onAiMessageCompleted(session, assistantMsg, targetMessages.indexOf(assistantMsg));
     }
-    return { error: task.error || '', content: answer, msg: assistantMsg, aborted: task.controller.signal.aborted };
+    return { error: task.error || '', content: answer, msg: assistantMsg, aborted: task.controller.signal.aborted, agentPaused: task.agentPaused === true };
   }
 
   /* ===================================================================

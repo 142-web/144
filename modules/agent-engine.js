@@ -16,6 +16,22 @@
     PROXY_REJECTED: '代理拒绝请求', PROXY_UNAVAILABLE: '无法连接只读代理', STALE_CONTEXT: '工具上下文已变更', OK: '操作成功'
   });
   var maxSteps = 12;
+  var readTools = Object.freeze(['list_files', 'read_file', 'search_files']);
+  function getToolsSchema() {
+    function definition(name, description, parameter, schema, required) {
+      return { type: 'function', function: { name: name, description: description, parameters: {
+        type: 'object', properties: { [parameter]: schema }, required: required ? [parameter] : [], additionalProperties: false
+      } } };
+    }
+    return [
+      definition('list_files', '列出授权工作区中指定目录的直接子项。', 'dirPath',
+        { type: 'string', description: '相对工作区的目录路径，省略时列出根目录。', default: '.', maxLength: 2048 }, false),
+      definition('read_file', '读取授权工作区内的 UTF-8 文本文件。', 'filePath',
+        { type: 'string', description: '相对工作区的文件路径，例如 src/main.js。', minLength: 1, maxLength: 2048 }, true),
+      definition('search_files', '在授权工作区内搜索文本，按区分大小写的字面关键词匹配。', 'query',
+        { type: 'string', description: '非空单行关键词，不是正则表达式。', minLength: 1, maxLength: 256 }, true)
+    ];
+  }
   var mode = 'Normal';
   var settings = new WeakMap();
   var runs = new WeakMap();
@@ -57,9 +73,11 @@
   }
   function validate(tool, args) {
     var key = tools[tool];
-    if (!args || typeof args !== 'object' || Array.isArray(args) || !Object.hasOwn(args, key)) return null;
+    if (!args || typeof args !== 'object' || Array.isArray(args)) return null;
     if (Object.keys(args).some(function (field) { return field !== key && !(tool === 'write_file' && field === 'content'); })) return null;
-    var value = args[key];
+    var hasValue = Object.hasOwn(args, key);
+    if (!hasValue && tool !== 'list_files') return null;
+    var value = hasValue ? args[key] : '.';
     if (key === 'query') {
       if (typeof value !== 'string' || !value.trim() || value.length > 256 || /[\0\r\n]/.test(value)) return null;
     } else {
@@ -75,7 +93,10 @@
       active.controller.abort();
     }
   }
-  async function executeTool(tool, args) {
+  async function executeTool(tool, args, context) {
+    if (context && (context.signal.aborted || owner() !== context.owner || mode !== context.mode)) {
+      return result('STALE_CONTEXT', readTools.includes(tool) ? tool : '');
+    }
     var known = typeof tool === 'string' && Object.hasOwn(tools, tool);
     if (!known) tool = '';
     if (mode === 'Normal') return result('MODE_DISABLED', tool);
@@ -101,6 +122,8 @@
     var controller = new AbortController();
     var request = { owner: sub, config: config, mode: mode, controller: controller, invalidated: false };
     active = request;
+    var cancel = function () { request.invalidated = true; controller.abort(); };
+    if (context) context.signal.addEventListener('abort', cancel, { once: true });
     var timer = window.setTimeout(function () { controller.abort(); }, 8000);
     try {
       var response = await window.fetch(endpoint, {
@@ -121,8 +144,14 @@
       return result(request.invalidated ? 'STALE_CONTEXT' : 'PROXY_UNAVAILABLE', tool);
     } finally {
       window.clearTimeout(timer);
+      if (context) context.signal.removeEventListener('abort', cancel);
       active = null;
     }
+  }
+
+  function execute(tool, args, context) {
+    // 模型只可请求读工具；统一交给现有权限入口，不接触写删协议。
+    return readTools.includes(tool) ? executeTool(tool, args, context) : result('UNKNOWN_TOOL', '');
   }
 
   function svg(name) {
@@ -247,8 +276,8 @@
     track.appendChild(capsule);
     host.initToolbarSorting();
   }
-  window.MyChatAgent = Object.freeze({ executeTool: executeTool, getMode: function () { return mode; },
-    getLogs: function () { return logs.slice(); } });
+  window.MyChatAgent = Object.freeze({ executeTool: executeTool, execute: execute, getToolsSchema: getToolsSchema,
+    maxSteps: maxSteps, getMode: function () { return mode; }, getLogs: function () { return logs.slice(); } });
   window.addEventListener('mychat-context-changed', checkActiveContext);
   window.addEventListener('mychat-session-selected', checkActiveContext);
   // 自动重试先挂载输入上方轨道；若脚本被延后加载则再尝试一次。

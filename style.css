@@ -1260,6 +1260,15 @@ body {
   white-space: normal;
 }
 
+.agent-tool-traces { display: grid; gap: 4px; min-width: 0; max-width: 100%; margin-bottom: 6px; }
+.agent-tool-trace { min-width: 0; border: 1px solid var(--border); border-radius: 6px; color: var(--text-muted); font-size: 12px; }
+.agent-tool-trace > summary { display: flex; align-items: center; gap: 4px; padding: 3px 7px; cursor: pointer; list-style: none; }
+.agent-tool-trace > summary::-webkit-details-marker { display: none; }
+.agent-tool-trace > summary > svg { flex: none; }
+.agent-tool-trace[open] > summary > svg { transform: rotate(90deg); }
+.agent-tool-trace > summary > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-tool-trace > pre { max-height: 12em; overflow: auto; margin: 0; padding: 6px 8px; border-top: 1px solid var(--border); white-space: pre-wrap; overflow-wrap: anywhere; font-size: inherit; }
+
 /* ===================================================================
    消息底部统计小字栏：时间 / 模型 / Token / 缓存 / 耗时
    常驻显示，不随鼠标悬浮隐藏；字体柔和次要，不干扰正文阅读
