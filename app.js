@@ -1325,6 +1325,8 @@
           askPrompt: config.askPrompt, codePrompt: config.codePrompt, maxSteps: config.maxSteps,
           maxConsecutiveErrors: config.maxConsecutiveErrors, maxReadLines: config.maxReadLines,
           preventDuplicates: config.preventDuplicates,
+          subtaskProviderId: typeof config.subtaskProviderId === 'string' ? config.subtaskProviderId : '',
+          subtaskModel: typeof config.subtaskModel === 'string' ? config.subtaskModel : '',
           // 只保存挂载元数据，不保存文件正文或会话授权。
           mounts: Array.isArray(config.mounts) ? config.mounts.slice(0, 12).filter(function (item) {
             return item && typeof item.path === 'string' && typeof item.name === 'string';
@@ -5668,6 +5670,7 @@
       bubble._mdBody.style.display = '';
       bubble._mdBody.textContent = task.waitText;
     }
+    if (task.approvalCard) mountAgentApprovalCard(bubble, task.approvalCard);
   }
 
   function updateMessageRowIndex(row, index) {
@@ -5917,6 +5920,126 @@
       preview.textContent = '参数：' + record.args + '\n返回：' + record.result;
       details.append(summary, preview);
       group.appendChild(details);
+    });
+  }
+
+  function mountAgentApprovalCard(bubble, card) {
+    if (!bubble || !card) return;
+    var anchor = bubble._agentToolTraces && bubble._agentToolTraces.parentNode === bubble
+      ? bubble._agentToolTraces.nextSibling
+      : (bubble._nativeCot && bubble._nativeCot.parentNode === bubble ? bubble._nativeCot : bubble.firstChild);
+    bubble.insertBefore(card, anchor);
+    bubble._agentApprovalCard = card;
+  }
+
+  function updateAgentApprovalCard(card, state, statusText) {
+    if (!card) return;
+    card.dataset.state = state;
+    var badge = card.querySelector('.agent-approval-status');
+    if (badge) badge.textContent = statusText || '';
+    var actions = card.querySelector('.agent-approval-actions');
+    if (actions && state !== 'pending') {
+      actions.querySelectorAll('button').forEach(function (btn) { btn.disabled = true; });
+    }
+  }
+
+  function createAgentApprovalCard(meta, onApprove, onReject) {
+    var card = document.createElement('div');
+    card.className = 'agent-approval-card';
+    card.dataset.state = 'pending';
+
+    var head = document.createElement('div');
+    head.className = 'agent-approval-head';
+    var titleWrap = document.createElement('span');
+    titleWrap.className = 'agent-approval-title';
+    titleWrap.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/><path d="M12 8v4m0 4h.01"/></svg>';
+    var labelEl = document.createElement('span');
+    labelEl.textContent = meta && meta.label ? meta.label : '待确认操作';
+    titleWrap.appendChild(labelEl);
+
+    var statusEl = document.createElement('span');
+    statusEl.className = 'agent-approval-status';
+    statusEl.textContent = '待确认';
+    head.append(titleWrap, statusEl);
+    card.appendChild(head);
+
+    if (meta && meta.summary) {
+      var summary = document.createElement('div');
+      summary.className = 'agent-approval-summary';
+      summary.textContent = meta.summary;
+      summary.title = meta.summary;
+      card.appendChild(summary);
+    }
+
+    if (meta && meta.detail) {
+      var details = document.createElement('details');
+      details.className = 'agent-approval-detail';
+      var dtSum = document.createElement('summary');
+      dtSum.innerHTML = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><path d="m6 4 4 4-4 4" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>查看内容</span>';
+      var pre = document.createElement('pre');
+      pre.textContent = meta.detail.length > 4000 ? meta.detail.slice(0, 4000) + '\n…（已截断）' : meta.detail;
+      details.append(dtSum, pre);
+      card.appendChild(details);
+    }
+
+    var actions = document.createElement('div');
+    actions.className = 'agent-approval-actions';
+
+    var approveBtn = document.createElement('button');
+    approveBtn.type = 'button';
+    approveBtn.className = 'agent-approval-btn is-approve';
+    approveBtn.dataset.approvalAction = 'approve';
+    approveBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg><span>允许执行</span>';
+    approveBtn.onclick = onApprove;
+
+    var rejectBtn = document.createElement('button');
+    rejectBtn.type = 'button';
+    rejectBtn.className = 'agent-approval-btn is-reject';
+    rejectBtn.dataset.approvalAction = 'reject';
+    rejectBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg><span>拒绝</span>';
+    rejectBtn.onclick = onReject;
+
+    actions.append(approveBtn, rejectBtn);
+    card.appendChild(actions);
+    return card;
+  }
+
+  function requestAgentApproval(task, meta, getBubble, signal) {
+    if (signal && signal.aborted) return Promise.resolve({ decision: 'aborted', card: null });
+    return new Promise(function (resolve) {
+      var settled = false;
+      var card = null;
+      function finish(decision) {
+        if (settled) return;
+        settled = true;
+        if (signal) signal.removeEventListener('abort', onAbort);
+        resolve({ decision: decision, card: card });
+      }
+      function onAbort() {
+        updateAgentApprovalCard(card, 'aborted', '已取消');
+        finish('aborted');
+      }
+      card = createAgentApprovalCard(
+        meta,
+        function () {
+          updateAgentApprovalCard(card, 'running', '执行中');
+          finish('approved');
+        },
+        function () {
+          updateAgentApprovalCard(card, 'rejected', '已拒绝');
+          finish('rejected');
+        }
+      );
+      task.approvalCard = card;
+      var hostBubble = typeof getBubble === 'function' ? getBubble() : null;
+      if (hostBubble && hostBubble.isConnected && (!task.isViewingTarget || task.isViewingTarget())) {
+        mountAgentApprovalCard(hostBubble, card);
+        if (!userScrolledUp) scrollToBottom();
+      }
+      if (signal) {
+        if (signal.aborted) { onAbort(); return; }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
     });
   }
 
@@ -11173,7 +11296,7 @@
         var body = { model: activeModel.id, messages: wireMessages, stream: isStreamMode };
         roundOffersTools = canUseAgent() && !agentForceSummary && retryCount === 0;
         if (roundOffersTools) {
-          body.tools = agent.getToolsSchema();
+          body.tools = agent.getToolsSchema(agentMode);
           body.tool_choice = 'auto';
         }
 
@@ -11517,6 +11640,7 @@
             if (task.controller.signal.aborted) throw new Error('请求已中止');
             var fnName = tc.function.name;
             var resultString = '已达步数上限，未执行';
+            var approvalCard = null;
             if (agentStepCount < agentStepLimit) {
               if (!canUseAgent()) throw new Error('工具上下文已变更');
               agentStepCount++;
@@ -11525,11 +11649,54 @@
                 try { parsedArgs = JSON.parse(tc.function.arguments); }
                 catch (_) { throw new Error('工具参数不是有效的 JSON'); }
                 if (!parsedArgs || typeof parsedArgs !== 'object' || Array.isArray(parsedArgs)) throw new Error('工具参数必须是对象');
-                var toolResult = await agent.execute(fnName, parsedArgs, agentContext);
-                if (!toolResult || !toolResult.ok) throw new Error(toolResult && toolResult.message || '工具执行失败');
-                resultString = typeof toolResult.data === 'string' ? toolResult.data : JSON.stringify(toolResult.data) || '';
-                consecutiveToolErrors = 0;
+                var currentPerms = typeof agent.getPermissions === 'function' ? agent.getPermissions(agentContext.owner) : null;
+                var needConfirm = typeof agent.needsApproval === 'function' ? agent.needsApproval(fnName, currentPerms) : true;
+                var userRejected = false;
+                if (needConfirm) {
+                  var actionMeta = typeof agent.getActionMeta === 'function'
+                    ? agent.getActionMeta(fnName, parsedArgs)
+                    : { tool: fnName, label: fnName, summary: '', detail: tc.function.arguments };
+                  task.latestRender = { content: '等待确认操作…' };
+                  bubble._latestRender = task.latestRender;
+                  if (isCurrentSession(targetSession, targetSubChatId) && task.isViewingTarget() && bubble.isConnected) {
+                    renderAssistantBubble(bubble, task.latestRender, false);
+                  }
+                  var approval = await requestAgentApproval(task, actionMeta, function () { return bubble; }, task.controller.signal);
+                  approvalCard = approval.card;
+                  if (approval.decision === 'aborted' || task.controller.signal.aborted) {
+                    if (approvalCard) updateAgentApprovalCard(approvalCard, 'aborted', '已取消');
+                    task.approvalCard = null;
+                    throw new Error('请求已中止');
+                  }
+                  if (approval.decision === 'rejected') {
+                    userRejected = true;
+                    task.approvalCard = null;
+                    resultString = JSON.stringify({ ok: false, rejected: true, error: '用户拒绝了本次操作' });
+                  }
+                }
+                if (!userRejected) {
+                  task.latestRender = { content: '正在调用工具…' };
+                  bubble._latestRender = task.latestRender;
+                  if (isCurrentSession(targetSession, targetSubChatId) && task.isViewingTarget() && bubble.isConnected) {
+                    renderAssistantBubble(bubble, task.latestRender, false);
+                  }
+                  var toolResult = await agent.execute(fnName, parsedArgs, agentContext);
+                  if (!toolResult || !toolResult.ok) {
+                    if (approvalCard) updateAgentApprovalCard(approvalCard, 'error', '失败');
+                    task.approvalCard = null;
+                    throw new Error(toolResult && toolResult.message || '工具执行失败');
+                  }
+                  if (approvalCard) updateAgentApprovalCard(approvalCard, 'approved', '已完成');
+                  task.approvalCard = null;
+                  resultString = typeof toolResult.data === 'string' ? toolResult.data : JSON.stringify(toolResult.data) || '';
+                  consecutiveToolErrors = 0;
+                }
               } catch (toolError) {
+                if (task.controller.signal.aborted) throw toolError;
+                if (approvalCard && approvalCard.dataset.state === 'running') {
+                  updateAgentApprovalCard(approvalCard, 'error', '失败');
+                }
+                task.approvalCard = null;
                 consecutiveToolErrors++;
                 resultString = '工具错误：' + (toolError && toolError.message || '工具执行失败');
               }
@@ -11872,6 +12039,12 @@
       }
     }
     } finally {
+      if (task.approvalCard) {
+        if (task.approvalCard.dataset.state === 'pending' || task.approvalCard.dataset.state === 'running') {
+          updateAgentApprovalCard(task.approvalCard, 'aborted', '已取消');
+        }
+        task.approvalCard = null;
+      }
       if (task.continuationHud && memModule && memModule.updateHudTask) {
         memModule.updateHudTask(task.continuationHud,
           task.controller.signal.aborted || task.error ? 'stopped' : 'success',

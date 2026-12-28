@@ -26,24 +26,69 @@
   }
   var modes = ['Normal', 'Ask', 'Code'];
   var modeLabels = { Normal: '普通', Ask: '只读', Code: '代码' };
-  var tools = Object.freeze({ list_files: 'dirPath', read_file: 'filePath', search_files: 'query', write_file: 'filePath', delete_file: 'filePath' });
+  var readTools = Object.freeze(['list_files', 'read_file', 'search_files']);
+  var writeTools = Object.freeze(['write_file', 'replace_in_file']);
+  var commandTools = Object.freeze(['run_command']);
+  var allTools = Object.freeze(readTools.concat(writeTools, commandTools));
+  var toolLabels = Object.freeze({
+    list_files: '列出目录',
+    read_file: '读取文件',
+    search_files: '搜索文本',
+    write_file: '写入文件',
+    replace_in_file: '局部替换',
+    run_command: '执行命令',
+    delegate_subtask: '派发子任务'
+  });
+  var tools = Object.freeze({
+    list_files: 'dirPath',
+    read_file: 'filePath',
+    search_files: 'query',
+    write_file: 'path',
+    replace_in_file: 'path',
+    run_command: 'command'
+  });
+  var defaultPermissions = Object.freeze({
+    subtaskEnabled: false,
+    autoApproveRead: false,
+    autoApproveWrite: false,
+    autoApproveCommand: false,
+    autoApproveSubtask: false
+  });
+  var permissionDefs = Object.freeze([
+    { key: 'subtaskEnabled', label: '启用后台子任务' },
+    { key: 'autoApproveRead', label: '自动允许读取文件' },
+    { key: 'autoApproveWrite', label: '自动允许写入/修改文件' },
+    { key: 'autoApproveCommand', label: '自动允许执行命令' },
+    { key: 'autoApproveSubtask', label: '自动允许派发子任务' }
+  ]);
   var messages = Object.freeze({
     MODE_DISABLED: '普通模式禁用工具', UNKNOWN_TOOL: '不支持此工具', READ_ONLY: '只读模式禁止修改',
     INVALID_ARGS: '工具参数无效', WORKSPACE_NOT_READY: '工作区路径未就绪', DESKTOP_ONLY: '仅桌面端可连接代理',
     AUTH_REQUIRED: '请从托盘重启桌面端', DUPLICATE: '已提交相同操作', STEP_LIMIT: '已达子对话步数上限',
-    BUSY: '工作区操作进行中', PENDING_CONFIRMATION: '待确认；代理仅只读',
-    PROXY_REJECTED: '代理拒绝请求', PROXY_UNAVAILABLE: '无法连接只读代理', STALE_CONTEXT: '工具上下文已变更', OK: '操作成功'
+    BUSY: '工作区操作进行中', PROXY_REJECTED: '代理拒绝请求', PROXY_UNAVAILABLE: '无法连接本地代理',
+    STALE_CONTEXT: '工具上下文已变更', REJECTED: '用户拒绝了本次操作', OK: '操作成功'
   });
   var defaultConfig = Object.freeze({
     askPrompt: '只读侦察：检查相关代码与文档，给出证据、风险和建议，不修改文件。',
     codePrompt: '编码施工：先定位相关代码，再说明最小变更和验证方式。仅使用已授权工具，不声称完成未执行的修改。',
-    maxSteps: 12, maxConsecutiveErrors: 3, maxReadLines: 250, preventDuplicates: true
+    maxSteps: 12, maxConsecutiveErrors: 3, maxReadLines: 250, preventDuplicates: true,
+    subtaskProviderId: '', subtaskModel: ''
   });
   function boundedInt(value, min, max, fallback) {
     return Number.isSafeInteger(value) ? Math.max(min, Math.min(max, value)) : fallback;
   }
   function mountPath(value) {
     return typeof value === 'string' && value.length <= 2048 && /^[a-z]:\\[^\\]/i.test(value) && !/[\x00-\x1f]/.test(value);
+  }
+  function normalizePermissions(value) {
+    var src = value && typeof value === 'object' ? value : {};
+    return {
+      subtaskEnabled: src.subtaskEnabled === true,
+      autoApproveRead: src.autoApproveRead === true,
+      autoApproveWrite: src.autoApproveWrite === true,
+      autoApproveCommand: src.autoApproveCommand === true,
+      autoApproveSubtask: src.autoApproveSubtask === true
+    };
   }
   function normalizeConfig(value) {
     var data = value && typeof value === 'object' ? value : {};
@@ -52,6 +97,12 @@
       if (!item || !mountPath(item.path) || mounts.some(function (saved) { return saved.path === item.path; })) return;
       mounts.push({ path: item.path, name: item.path.split('\\').pop(), enabled: item.enabled === true });
     });
+    var subtaskProviderId = typeof data.subtaskProviderId === 'string' ? data.subtaskProviderId.trim() : '';
+    var subtaskModel = typeof data.subtaskModel === 'string' ? data.subtaskModel.trim() : '';
+    if (!subtaskProviderId || !subtaskModel) {
+      subtaskProviderId = '';
+      subtaskModel = '';
+    }
     return {
       mounts: mounts,
       askPrompt: typeof data.askPrompt === 'string' ? data.askPrompt : defaultConfig.askPrompt,
@@ -59,7 +110,9 @@
       maxSteps: boundedInt(data.maxSteps, 1, 50, defaultConfig.maxSteps),
       maxConsecutiveErrors: boundedInt(data.maxConsecutiveErrors, 1, 10, defaultConfig.maxConsecutiveErrors),
       maxReadLines: boundedInt(data.maxReadLines, 0, Number.MAX_SAFE_INTEGER, defaultConfig.maxReadLines),
-      preventDuplicates: data.preventDuplicates !== false
+      preventDuplicates: data.preventDuplicates !== false,
+      subtaskProviderId: subtaskProviderId,
+      subtaskModel: subtaskModel
     };
   }
   var runtime = normalizeConfig(host.loadAgentConfig());
@@ -90,28 +143,98 @@
     }
     return parts.join('\n\n');
   }
-  var readTools = Object.freeze(['list_files', 'read_file', 'search_files']);
-  function getToolsSchema() {
-    function definition(name, description, parameter, schema, required) {
+  function getToolsSchema(targetMode) {
+    var key = String(targetMode === undefined ? mode : targetMode || '').toLowerCase();
+    if (key !== 'ask' && key !== 'code') return [];
+    function definition(name, description, properties, required) {
       return { type: 'function', function: { name: name, description: description, parameters: {
-        type: 'object', properties: { [parameter]: schema }, required: required ? [parameter] : [], additionalProperties: false
+        type: 'object', properties: properties, required: required || [], additionalProperties: false
       } } };
     }
-    return [
-      definition('list_files', '列出授权工作区中指定目录的直接子项。', 'dirPath',
-        { type: 'string', description: '相对工作区的目录路径，省略时列出根目录。', default: '.', maxLength: 2048 }, false),
-      definition('read_file', '读取授权工作区内的 UTF-8 文本文件。', 'filePath',
-        { type: 'string', description: '相对工作区的文件路径，例如 src/main.js。', minLength: 1, maxLength: 2048 }, true),
-      definition('search_files', '在授权工作区内搜索文本，按区分大小写的字面关键词匹配。', 'query',
-        { type: 'string', description: '非空单行关键词，不是正则表达式。', minLength: 1, maxLength: 256 }, true)
+    var schemas = [
+      definition('list_files', '列出授权工作区中指定目录的直接子项。', {
+        dirPath: { type: 'string', description: '相对工作区的目录路径，省略时列出根目录。', default: '.', maxLength: 2048 }
+      }, []),
+      definition('read_file', '读取授权工作区内的 UTF-8 文本文件。', {
+        filePath: { type: 'string', description: '相对工作区的文件路径，例如 src/main.js。', minLength: 1, maxLength: 2048 }
+      }, ['filePath']),
+      definition('search_files', '在授权工作区内搜索文本，按区分大小写的字面关键词匹配。', {
+        query: { type: 'string', description: '非空单行关键词，不是正则表达式。', minLength: 1, maxLength: 256 }
+      }, ['query'])
     ];
+    if (key === 'code') {
+      schemas.push(
+        definition('write_file', '向授权工作区内的指定相对路径写入 UTF-8 文本文件（不存在则创建，存在则覆盖）。', {
+          path: { type: 'string', description: '相对工作区的文件路径，例如 src/new.js。', minLength: 1, maxLength: 2048 },
+          content: { type: 'string', description: '要写入的完整文本内容。' }
+        }, ['path', 'content']),
+        definition('replace_in_file', '在授权工作区内的指定文本文件中执行字面字符串替换。', {
+          path: { type: 'string', description: '相对工作区的文件路径。', minLength: 1, maxLength: 2048 },
+          search: { type: 'string', description: '要查找的非空原文片段。', minLength: 1 },
+          replace: { type: 'string', description: '用于替换的新文本。' },
+          replaceAll: { type: 'boolean', description: '是否替换全部匹配项，默认仅替换首处。', default: false }
+        }, ['path', 'search', 'replace']),
+        definition('run_command', '在授权工作区根目录执行命令行指令并返回退出码及输出。', {
+          command: { type: 'string', description: '要执行的命令字符串。', minLength: 1, maxLength: 4000 },
+          timeoutMs: { type: 'integer', description: '超时时间（毫秒），范围 1000-120000，默认 30000。', minimum: 1000, maximum: 120000 }
+        }, ['command'])
+      );
+    }
+    return schemas;
+  }
+  function needsApproval(toolName, permissions) {
+    var perms = normalizePermissions(permissions);
+    if (readTools.includes(toolName)) return !perms.autoApproveRead;
+    if (writeTools.includes(toolName)) return !perms.autoApproveWrite;
+    if (commandTools.includes(toolName)) return !perms.autoApproveCommand;
+    if (toolName === 'delegate_subtask') return !perms.autoApproveSubtask;
+    return true;
+  }
+  function getActionMeta(toolName, args) {
+    var data = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+    var label = toolLabels[toolName] || String(toolName || '未知操作');
+    var summary = '';
+    var detail = '';
+    if (toolName === 'list_files') {
+      summary = typeof data.dirPath === 'string' && data.dirPath.trim() ? data.dirPath : '.';
+    } else if (toolName === 'read_file') {
+      summary = typeof data.filePath === 'string' ? data.filePath : '';
+    } else if (toolName === 'search_files') {
+      summary = typeof data.query === 'string' ? data.query : '';
+    } else if (toolName === 'write_file') {
+      summary = typeof data.path === 'string' ? data.path : '';
+      detail = typeof data.content === 'string' ? data.content : '';
+    } else if (toolName === 'replace_in_file') {
+      summary = typeof data.path === 'string' ? data.path : '';
+      detail = '查找：\n' + (typeof data.search === 'string' ? data.search : '') +
+        '\n\n替换为：\n' + (typeof data.replace === 'string' ? data.replace : '') +
+        (data.replaceAll ? '\n\n（替换全部匹配）' : '');
+    } else if (toolName === 'run_command') {
+      summary = typeof data.command === 'string' ? data.command : '';
+      if (Number.isSafeInteger(data.timeoutMs)) detail = '超时：' + data.timeoutMs + ' ms';
+    } else {
+      try { detail = JSON.stringify(data, null, 2); } catch (_) { detail = ''; }
+    }
+    return { tool: toolName, label: label, summary: summary, detail: detail };
   }
   var mode = 'Normal';
   var settings = new WeakMap();
+  var subChatPermissions = new WeakMap();
   var runs = new WeakMap();
   var logs = [];
   var active = null;
   var capsule, modeButton, menu, menuOwner, configuring;
+  function getPermissions(sub) {
+    var target = sub === undefined ? owner() : sub;
+    if (!target || typeof target !== 'object') return normalizePermissions(defaultPermissions);
+    return normalizePermissions(subChatPermissions.get(target));
+  }
+  function setPermission(sub, key, value) {
+    if (!sub || typeof sub !== 'object' || !Object.hasOwn(defaultPermissions, key)) return;
+    var current = getPermissions(sub);
+    current[key] = value === true;
+    subChatPermissions.set(sub, current);
+  }
   var icons = {
     Normal: 'M12 4v3M9 4h3M5 8h14v12H5zM2 12v4m20-4v4M9 13h.01M15 13h.01M9 17h6',
     Ask: 'M21 21l-5-5M18 11a7 7 0 1 1-14 0 7 7 0 0 1 14 0z',
@@ -152,20 +275,58 @@
     return parts.join('/');
   }
   function validate(tool, args) {
-    var key = tools[tool];
     if (!args || typeof args !== 'object' || Array.isArray(args)) return null;
-    if (Object.keys(args).some(function (field) { return field !== key && !(tool === 'write_file' && field === 'content'); })) return null;
-    var hasValue = Object.hasOwn(args, key);
-    if (!hasValue && tool !== 'list_files') return null;
-    var value = hasValue ? args[key] : '.';
-    if (key === 'query') {
-      if (typeof value !== 'string' || !value.trim() || value.length > 256 || /[\0\r\n]/.test(value)) return null;
-    } else {
-      value = relativePath(value, tool === 'list_files');
-      if (value === null) return null;
+    var fields = Object.keys(args);
+    if (tool === 'list_files') {
+      if (fields.some(function (f) { return f !== 'dirPath'; })) return null;
+      var dir = Object.hasOwn(args, 'dirPath') ? args.dirPath : '.';
+      dir = relativePath(dir, true);
+      if (dir === null) return null;
+      return { args: { dirPath: dir }, key: tool + '\0' + dir };
     }
-    if (tool === 'write_file' && (!Object.hasOwn(args, 'content') || typeof args.content !== 'string' || !args.content.trim())) return null;
-    return { args: { [key]: value }, key: tool + '\0' + value };
+    if (tool === 'read_file') {
+      if (fields.some(function (f) { return f !== 'filePath'; }) || !Object.hasOwn(args, 'filePath')) return null;
+      var file = relativePath(args.filePath, false);
+      if (file === null) return null;
+      return { args: { filePath: file }, key: tool + '\0' + file };
+    }
+    if (tool === 'search_files') {
+      if (fields.some(function (f) { return f !== 'query'; }) || !Object.hasOwn(args, 'query')) return null;
+      var query = args.query;
+      if (typeof query !== 'string' || !query.trim() || query.length > 256 || /[\0\r\n]/.test(query)) return null;
+      return { args: { query: query }, key: tool + '\0' + query };
+    }
+    if (tool === 'write_file') {
+      if (fields.some(function (f) { return f !== 'path' && f !== 'content'; })) return null;
+      if (!Object.hasOwn(args, 'path') || !Object.hasOwn(args, 'content')) return null;
+      var writePath = relativePath(args.path, false);
+      if (writePath === null || typeof args.content !== 'string') return null;
+      var writeArgs = { path: writePath, content: args.content };
+      return { args: writeArgs, key: tool + '\0' + JSON.stringify(writeArgs) };
+    }
+    if (tool === 'replace_in_file') {
+      if (fields.some(function (f) { return f !== 'path' && f !== 'search' && f !== 'replace' && f !== 'replaceAll'; })) return null;
+      if (!Object.hasOwn(args, 'path') || !Object.hasOwn(args, 'search') || !Object.hasOwn(args, 'replace')) return null;
+      var replacePath = relativePath(args.path, false);
+      if (replacePath === null || typeof args.search !== 'string' || !args.search.length || typeof args.replace !== 'string') return null;
+      if (Object.hasOwn(args, 'replaceAll') && typeof args.replaceAll !== 'boolean') return null;
+      var replaceArgs = { path: replacePath, search: args.search, replace: args.replace };
+      if (args.replaceAll === true) replaceArgs.replaceAll = true;
+      return { args: replaceArgs, key: tool + '\0' + JSON.stringify(replaceArgs) };
+    }
+    if (tool === 'run_command') {
+      if (fields.some(function (f) { return f !== 'command' && f !== 'timeoutMs'; })) return null;
+      if (!Object.hasOwn(args, 'command')) return null;
+      var cmd = args.command;
+      if (typeof cmd !== 'string' || !cmd.trim() || cmd.length > 4000 || /\0/.test(cmd)) return null;
+      var cmdArgs = { command: cmd };
+      if (Object.hasOwn(args, 'timeoutMs')) {
+        if (!Number.isSafeInteger(args.timeoutMs)) return null;
+        cmdArgs.timeoutMs = Math.max(1000, Math.min(120000, args.timeoutMs));
+      }
+      return { args: cmdArgs, key: tool + '\0' + JSON.stringify(cmdArgs) };
+    }
+    return null;
   }
   function checkActiveContext() {
     if (active && (owner() !== active.owner || settings.get(active.owner) !== active.config || mode !== active.mode)) {
@@ -175,14 +336,14 @@
   }
   async function executeTool(tool, args, context) {
     if (context && (context.signal.aborted || owner() !== context.owner || mode !== context.mode)) {
-      return result('STALE_CONTEXT', readTools.includes(tool) ? tool : '');
+      return result('STALE_CONTEXT', allTools.includes(tool) ? tool : '');
     }
     var known = typeof tool === 'string' && Object.hasOwn(tools, tool);
     if (!known) tool = '';
     if (mode === 'Normal') return result('MODE_DISABLED', tool);
     if (!known) return result('UNKNOWN_TOOL', tool);
-    var writes = tool === 'write_file' || tool === 'delete_file';
-    if (writes && mode !== 'Code') return result('READ_ONLY', tool);
+    var mutates = writeTools.includes(tool) || commandTools.includes(tool);
+    if (mutates && mode !== 'Code') return result('READ_ONLY', tool);
     var operation = validate(tool, args);
     if (!operation) return result('INVALID_ARGS', tool);
     var sub = owner();
@@ -200,22 +361,32 @@
     run.count++;
     run.seen.add(operation.key);
     if (tool === 'read_file') operation.args.maxLines = configForRun.maxReadLines;
-    // 现有代理没有写协议：只报告待确认，不登记执行回调，不发请求。
-    if (writes) return result('PENDING_CONFIRMATION', tool);
 
+    var fetchTimeout = tool === 'run_command'
+      ? (operation.args.timeoutMs || 30000) + 10000
+      : writeTools.includes(tool) ? 15000 : 8000;
     var controller = new AbortController();
     var request = { owner: sub, config: config, mode: mode, controller: controller, invalidated: false };
     active = request;
     var cancel = function () { request.invalidated = true; controller.abort(); };
     if (context) context.signal.addEventListener('abort', cancel, { once: true });
-    var timer = window.setTimeout(function () { controller.abort(); }, 8000);
+    var timer = window.setTimeout(function () { controller.abort(); }, fetchTimeout);
     try {
       var response = await bridgePost('/tool/execute', {
         toolName: tool, args: operation.args, workspacePath: config.workspacePath
       }, controller.signal);
       if (!response.ok) {
+        var errDetail = '';
+        try {
+          var errPayload = await response.json();
+          if (errPayload && typeof errPayload.error === 'string' && errPayload.error.trim()) {
+            errDetail = errPayload.error.trim();
+          }
+        } catch (_) {}
         checkActiveContext();
-        return result(request.invalidated ? 'STALE_CONTEXT' : 'PROXY_REJECTED', tool, response.status, sub);
+        var rejected = result(request.invalidated ? 'STALE_CONTEXT' : 'PROXY_REJECTED', tool, response.status, sub);
+        if (!request.invalidated && errDetail) rejected.message = errDetail;
+        return rejected;
       }
       var data = await response.json();
       checkActiveContext();
@@ -232,8 +403,7 @@
   }
 
   function execute(tool, args, context) {
-    // 模型只可请求读工具；统一交给现有权限入口，不接触写删协议。
-    return readTools.includes(tool) ? executeTool(tool, args, context) : result('UNKNOWN_TOOL', '');
+    return allTools.includes(tool) ? executeTool(tool, args, context) : result('UNKNOWN_TOOL', '');
   }
 
   function svg(name) {
@@ -265,6 +435,73 @@
   function syncWorkspace() {
     var config = settings.get(menuOwner);
     menu.querySelector('#agent-workspace-path').value = config ? config.workspacePath : '';
+  }
+  function syncSubChatPermissions() {
+    var container = menu && menu.querySelector('#agent-subchat-permissions');
+    if (!container) return;
+    var sub = menuOwner;
+    var perms = getPermissions(sub);
+    container.querySelectorAll('input[data-perm-key]').forEach(function (input) {
+      input.checked = perms[input.dataset.permKey] === true;
+      input.disabled = !sub;
+    });
+  }
+  function renderSubtaskModelSelect() {
+    var select = menu && menu.querySelector('#agent-subtask-model');
+    if (!select) return;
+    select.replaceChildren();
+    var defOpt = document.createElement('option');
+    defOpt.value = '';
+    defOpt.textContent = '跟随当前主对话模型';
+    select.appendChild(defOpt);
+    var savedPid = runtime.subtaskProviderId;
+    var savedMid = runtime.subtaskModel;
+    var targetVal = savedPid && savedMid ? JSON.stringify([savedPid, savedMid]) : '';
+    var found = false;
+    var providers = typeof host.getProviders === 'function' ? host.getProviders() : [];
+    (Array.isArray(providers) ? providers : []).forEach(function (provider) {
+      if (!provider || !provider.id || !Array.isArray(provider.models) || !provider.models.length) return;
+      var group = document.createElement('optgroup');
+      group.label = provider.name || provider.id;
+      provider.models.forEach(function (model) {
+        if (!model || !model.id) return;
+        var opt = document.createElement('option');
+        var val = JSON.stringify([provider.id, model.id]);
+        opt.value = val;
+        opt.textContent = model.alias ? model.alias + ' (' + model.id + ')' : model.id;
+        if (val === targetVal) found = true;
+        group.appendChild(opt);
+      });
+      if (group.childElementCount) select.appendChild(group);
+    });
+    if (targetVal && !found) {
+      var missing = document.createElement('option');
+      missing.value = targetVal;
+      missing.textContent = savedMid + '（当前不可用）';
+      select.appendChild(missing);
+    }
+    select.value = targetVal;
+  }
+  function saveSubtaskModel(select) {
+    var next = getRuntimeConfig();
+    var raw = select.value;
+    if (!raw) {
+      next.subtaskProviderId = '';
+      next.subtaskModel = '';
+    } else {
+      try {
+        var pair = JSON.parse(raw);
+        next.subtaskProviderId = Array.isArray(pair) && typeof pair[0] === 'string' ? pair[0] : '';
+        next.subtaskModel = Array.isArray(pair) && typeof pair[1] === 'string' ? pair[1] : '';
+      } catch (_) {
+        next.subtaskProviderId = '';
+        next.subtaskModel = '';
+      }
+    }
+    next = normalizeConfig(next);
+    if (host.saveAgentConfig(next)) runtime = next;
+    else host.showToast('设置保存失败');
+    renderSubtaskModelSelect();
   }
   async function selectPath(folder, trigger) {
     var sub = menuOwner;
@@ -401,6 +638,12 @@
         }).join('') + '</div>' +
         '<section id="agent-panel-0" role="tabpanel" aria-labelledby="agent-tab-0"><label for="agent-workspace-path">工作区路径</label>' +
         '<div class="agent-console-row" id="agent-workspace-actions"><input id="agent-workspace-path" type="text" readonly placeholder="未选择"></div>' +
+        '<div class="agent-section-head"><span>当前对话权限与自动放行</span><span class="agent-perm-hint">仅对当前子对话生效，新对话默认全关</span></div>' +
+        '<div id="agent-subchat-permissions" class="agent-perm-list">' +
+        permissionDefs.map(function (item) {
+          return '<div class="agent-console-row"><span>' + item.label + '</span>' +
+            '<label class="ui-switch ui-switch-sm"><input type="checkbox" aria-label="' + item.label + '" data-perm-key="' + item.key + '"><span class="ui-switch-track"></span></label></div>';
+        }).join('') + '</div>' +
         '<div>运行日志</div><pre id="agent-options-logs"></pre></section>' +
         '<section id="agent-panel-1" role="tabpanel" aria-labelledby="agent-tab-1" hidden>' +
         '<label>Ask 模式提示词<textarea rows="4" data-agent-field="askPrompt"></textarea></label>' +
@@ -410,7 +653,8 @@
         '<label class="agent-console-row">单轮工具步数<input type="number" min="1" max="50" step="1" data-agent-field="maxSteps"></label>' +
         '<label class="agent-console-row">连续报错阈值<input type="number" min="1" max="10" step="1" data-agent-field="maxConsecutiveErrors"></label>' +
         '<label class="agent-console-row">读取行数（0 不限）<input type="number" min="0" step="1" data-agent-field="maxReadLines"></label>' +
-        '<div class="agent-console-row">禁止重复调用<label class="ui-switch ui-switch-sm"><input type="checkbox" aria-label="禁止重复调用" data-agent-field="preventDuplicates"><span class="ui-switch-track"></span></label></div></section></div>';
+        '<div class="agent-console-row">禁止重复调用<label class="ui-switch ui-switch-sm"><input type="checkbox" aria-label="禁止重复调用" data-agent-field="preventDuplicates"><span class="ui-switch-track"></span></label></div>' +
+        '<label class="agent-subtask-model-field" for="agent-subtask-model">子任务专用渠道与模型<select id="agent-subtask-model" aria-label="子任务专用渠道与模型"></select></label></section></div>';
       var close = button('close', '关闭', 'agent-console-icon');
       close.onclick = function () { menu.close(); };
       menu.querySelector('header').appendChild(close);
@@ -434,6 +678,17 @@
       menu.querySelectorAll('[data-agent-field]').forEach(function (input) {
         input.onchange = function () { saveField(input, input.dataset.agentField); };
       });
+      menu.querySelectorAll('input[data-perm-key]').forEach(function (input) {
+        input.onchange = function () {
+          if (!menuOwner || menuOwner !== owner()) { syncSubChatPermissions(); return; }
+          setPermission(menuOwner, input.dataset.permKey, input.checked);
+          syncSubChatPermissions();
+        };
+      });
+      var subtaskSelect = menu.querySelector('#agent-subtask-model');
+      if (subtaskSelect) {
+        subtaskSelect.onchange = function () { saveSubtaskModel(subtaskSelect); };
+      }
       menu.querySelectorAll('[role="tab"]').forEach(function (tab, i) {
         tab.onclick = function () { selectTab(i, false); };
         tab.onkeydown = function (event) {
@@ -448,7 +703,9 @@
     if (menu.open) return;
     menuOwner = owner();
     syncWorkspace();
+    syncSubChatPermissions();
     renderMounts();
+    renderSubtaskModelSelect();
     renderLogs();
     menu.querySelectorAll('[data-agent-field]').forEach(function (input) {
       if (input.type === 'checkbox') input.checked = runtime[input.dataset.agentField];
@@ -493,9 +750,19 @@
     track.appendChild(capsule);
     host.initToolbarSorting();
   }
-  window.MyChatAgent = Object.freeze({ executeTool: executeTool, execute: execute, getToolsSchema: getToolsSchema,
-    get maxSteps() { return runtime.maxSteps; }, getRuntimeConfig: getRuntimeConfig, buildModeSystemInjection: buildModeSystemInjection,
-    getMode: function () { return mode; }, getLogs: function () { return logs.slice(); } });
+  window.MyChatAgent = Object.freeze({
+    executeTool: executeTool,
+    execute: execute,
+    getToolsSchema: getToolsSchema,
+    needsApproval: needsApproval,
+    getPermissions: getPermissions,
+    getActionMeta: getActionMeta,
+    get maxSteps() { return runtime.maxSteps; },
+    getRuntimeConfig: getRuntimeConfig,
+    buildModeSystemInjection: buildModeSystemInjection,
+    getMode: function () { return mode; },
+    getLogs: function () { return logs.slice(); }
+  });
   function onContextChanged() {
     checkActiveContext();
     if (menu && menu.open && menuOwner !== owner()) {
