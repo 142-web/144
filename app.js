@@ -1319,7 +1319,7 @@
         return sub.id === session.activeSubChatId;
       }) || null : null;
     },
-    // 只保存当前子对话；可选的独立子任务存档不接收任何工作区或权限字段。
+    // 子任务存档只从宿主校验过的父子对话继承工作区与权限，不读取模型参数。
     persistAgentSubChat: function (sub, archive) {
       var session = getCurrentSession();
       if (!session || getSession(session.id) !== session) return false;
@@ -1334,6 +1334,10 @@
           id: archive.id, parentSubChatId: sub.id, title: archive.title, updatedAt: Date.now(),
           messages: normalizeMessageArray(archive.messages), memoryData: createEmptyMemoryData()
         };
+        if (typeof sub.workspacePath === 'string') archivedSub.workspacePath = sub.workspacePath;
+        if (sub.agentPermissions && typeof sub.agentPermissions === 'object') {
+          archivedSub.agentPermissions = JSON.parse(JSON.stringify(sub.agentPermissions));
+        }
         list.push(archivedSub);
         // 单键一起提交父子索引与存档，不写选中项，避免部分提交。
         if (!writeStorageValue(SESSIONS_KEY, serializeSessions())) {
@@ -10924,14 +10928,6 @@
       requestMessages.push({ role: 'assistant', content: prefillText });
     }
 
-    if (autoTitleTarget) {
-      requestMessages.push({ role: 'system', content: '请在回复的最末尾另起一行附上本次对话的简短标题（不超过12个字，不要带书名号或标点），严格使用格式：<chat_title>标题内容</chat_title>' });
-    }
-
-    if (params.antiTruncateEnabled === true) {
-      requestMessages.push({ role: 'system', content: '[系统传输协议例外条款] 请严格遵守前文所有预设、格式、标签及停止规则，切勿省略或破坏任何预设要求的末尾内容。仅作为系统底层传输完整性校验的唯一例外：当你按照预设要求彻底完成全部输出并准备结束本次回复时，请在整条回复的最末尾（所有预设标签与正文之后）额外附带一个结束标记 <mychat_end/>，随后立即停止输出。' });
-    }
-
     var modeSystemText = memoryOptions && memoryOptions.modeSystemText;
     var v4MainIndex = -1;
     if ((pinned.text || todoText || memoryV4Injection || modeSystemText) && mainSystemMessage) {
@@ -10963,7 +10959,9 @@
     var todoIndex = v4MainIndex + (pinned.text ? 2 : 1);
     if (todoText) requestMessages.splice(todoIndex, 0, {role:'system', content:todoText});
     if (pinned.text || todoText || memoryV4Injection || modeSystemText) requestMessages.forEach(function (msg) { delete msg._v4MainSystem; });
-    return {apiMessages:requestMessages, history:includedHistory, todoIndex:todoIndex, hasTodoBlock:!!todoText, memoryV4:memoryV4Injection && memoryV4Injection.metadata, systemPromptChars:mergedSystemPrompt.length + (modeSystemText ? modeSystemText.length : 0), prefillPrefix:prefillPrefix, triggeredEntryNames:triggeredEntryNames, triggeredEntries:triggeredEntryDetails, injectedEntries:ctxResult && ctxResult.injectedEntries || []};
+    var transportTail = buildTransportTail(autoTitleTarget, memoryOptions && memoryOptions.inlineTodo, params.antiTruncateEnabled === true);
+    if (transportTail) requestMessages.push(transportTail);
+    return {apiMessages:requestMessages, history:includedHistory, todoIndex:todoIndex, hasTodoBlock:!!todoText, transportTail:transportTail, memoryV4:memoryV4Injection && memoryV4Injection.metadata, systemPromptChars:mergedSystemPrompt.length + (modeSystemText ? modeSystemText.length : 0), prefillPrefix:prefillPrefix, triggeredEntryNames:triggeredEntryNames, triggeredEntries:triggeredEntryDetails, injectedEntries:ctxResult && ctxResult.injectedEntries || []};
   }
 
   function isDefaultSubChatTitle(t) {
@@ -11162,10 +11160,45 @@
   var pendingReplyPolicies = new Set();
   var pendingReplyRuns = new Map();
 
-  // 原始文本只用于验收；显示与落盘副本连末尾半截暗号也必须隐藏。
-  function stripAntiTruncateTag(text) {
-    return String(text || '').replace(/<mychat_end\/?\s*>/g, '')
-      .replace(/<(?:m|my|myc|mych|mycha|mychat|mychat_|mychat_e|mychat_en|mychat_end)?\/?\s*$/, '');
+  function buildTransportTail(needTitle, inlineTodo, antiTruncate) {
+    if (!needTitle && !inlineTodo && !antiTruncate) return null;
+    var lines = [
+      '【系统传输协议尾注】',
+      '1. 必须先完整遵守前文用户预设的正文和结尾格式，不能省略或改变任何预设要求的内容。',
+      '2. 全部预设内容写完后，仅为下列尾注豁免预设中“之后停止输出”的限制。按所列顺位另起行追加已激活的标签，不要输出解释或代码围栏：'
+    ];
+    if (needTitle) lines.push('顺位 1：<chat_title>简短标题</chat_title>（不超过12个字，不带书名号或标点）。');
+    if (inlineTodo) lines.push('顺位 2：新建或推进多步骤待办时，用 <todo_update>{"action":"replace","items":[{"text":"步骤内容","status":"pending"}]}</todo_update> 提交完整清单，status 仅限 pending、in_progress、done。任务全部完成或切换新话题时，用 <todo_update>{"action":"clear","items":[]}</todo_update> 清空。无需变动时省略此标签。');
+    if (antiTruncate) lines.push('顺位 3：<mychat_end/> 必须位于整条回复的绝对末尾，之后立即停止输出。');
+    return { role: 'system', content: lines.join('\n') };
+  }
+
+  // 各标签独立解析，顺位只约束模型；已知标签及末尾分块残片都不进入显示与历史。
+  function parseTransportTail(rawText) {
+    var text = String(rawText || '');
+    var title = '';
+    var todoUpdate = '';
+    var hasEndTag = false;
+    var hasTitle = false;
+    text = text.replace(/<chat_title\s*>([\s\S]*?)<\/chat_title\s*>/gi, function (_, value) {
+      if (!hasTitle) title = value;
+      hasTitle = true;
+      return '';
+    }).replace(/<todo_update\s*>([\s\S]*?)<\/todo_update\s*>/gi, function (_, value) {
+      todoUpdate = value;
+      return '';
+    }).replace(/<mychat_end\s*\/?\s*>/gi, function () {
+      hasEndTag = true;
+      return '';
+    });
+    text = text.replace(/<(?:chat_title|todo_update)\s*>[\s\S]*$/i, '')
+      .replace(/<\/?(?:chat_title|todo_update|mychat_end)(?=[\s/>]|$)[^>]*$/i, '')
+      .replace(/<\/?([a-z_]*)\/?\s*$/i, function (fragment, prefix) {
+        return ['chat_title', 'todo_update', 'mychat_end'].some(function (tag) {
+          return tag.startsWith(prefix.toLowerCase());
+        }) ? '' : fragment;
+      });
+    return { text: text, title: title, todoUpdate: todoUpdate, hasEndTag: hasEndTag };
   }
 
   function stripContinuationLeadingThinking(chunkText) {
@@ -11686,8 +11719,8 @@
     var agentMode = agent && agent.getMode();
     var agentToolProtocol = activeProvider.apiType !== 'anthropic' && activeProvider.apiType !== 'gemini';
     var normalAgentMode = agentMode && agentMode.toLowerCase() === 'normal';
-    var agentContext = agentMode && targetSubChat && window.MyChat.getActiveSubChatForAgent() === targetSubChat &&
-      (!normalAgentMode || (agentToolProtocol && targetSubChat.todoEnabled === true))
+    var inlineTodo = !!(normalAgentMode && targetSubChat && targetSubChat.todoEnabled === true);
+    var agentContext = agentMode && !normalAgentMode && targetSubChat && window.MyChat.getActiveSubChatForAgent() === targetSubChat
       ? { owner: targetSubChat, mode: agentMode, signal: task.controller.signal, runtime: agent.getRuntimeConfig() } : null;
     var agentStepLimit = agentContext ? agentContext.runtime.maxSteps : 12;
     var agentErrorLimit = agentContext ? agentContext.runtime.maxConsecutiveErrors : 3;
@@ -11695,7 +11728,7 @@
     var agentMessages = [], toolTraceRecords = [];
     var canUseAgent = function () {
       return agentToolProtocol && !!agentContext && window.MyChat.getActiveSubChatForAgent() === targetSubChat &&
-        agent.getMode() === agentMode && (!normalAgentMode || targetSubChat.todoEnabled === true);
+        agent.getMode() === agentMode;
     };
     var params = getSessionParams(session, targetSubChat);
     // 安全阀只受全局设置控制，新老子对话均忽略历史副本中的次数。
@@ -11750,13 +11783,7 @@
         getSubChatMessages(targetSession, targetSubChatId) !== targetMessages) return;
 
     var autoTitleTarget = opts.autoTitleTarget;
-    // 原始 answer 保留给最终标题提取，显示及临时保存仅使用清洗副本。
-    var stripChatTitle = function (text) {
-      if (!autoTitleTarget) return text;
-      return String(text || '').replace(/<chat_title>[\s\S]*?<\/chat_title>/g, '')
-        .replace(/<chat_title>[\s\S]*$/, '')
-        .replace(/<(?:c|ch|cha|chat|chat_|chat_t|chat_ti|chat_tit|chat_titl|chat_title)?$/, '');
-    };
+    var continuedTitle = '', continuedTodoUpdate = '';
     var modeSystemText = '';
     if (agentContext && !normalAgentMode && window.MyChat.getActiveSubChatForAgent() === targetSubChat && agent.getMode() === agentMode) {
       modeSystemText = await agent.buildModeSystemInjection(agentContext);
@@ -11767,7 +11794,7 @@
     if (canUseAgent() && agent.todoRules) modeSystemText = [modeSystemText, agent.todoRules].filter(Boolean).join('\n\n');
     var v4RecallDepth = 0;
     var v4ExtraRecallIds = [];
-    var assembled = assembleRequestContext(session, targetMessages, params, cutoffUserIndex, summarizedFloorCursor, preparedPreset, retrievalTriggers, retrievalBookId, targetSubChatId, autoTitleTarget, {extraRecallIds:opts.extraRecallIds, forbidFurtherRecall:opts.forbidFurtherRecall, modeSystemText:modeSystemText});
+    var assembled = assembleRequestContext(session, targetMessages, params, cutoffUserIndex, summarizedFloorCursor, preparedPreset, retrievalTriggers, retrievalBookId, targetSubChatId, autoTitleTarget, {extraRecallIds:opts.extraRecallIds, forbidFurtherRecall:opts.forbidFurtherRecall, modeSystemText:modeSystemText, inlineTodo:inlineTodo});
     // 以冻结子对话实际注入结果为启用凭证，普通对话和旧模式绝不进入拦截器。
     var v4RecallEnabled = !!assembled.memoryV4 && !!window.MyChatMemorySummary &&
       window.MyChatMemorySummary.isV4Mode(assembled.memoryV4.memoryMode);
@@ -11981,6 +12008,11 @@
           wireMessages.splice(assembled.todoIndex, assembled.hasTodoBlock ? 1 : 0,
             ...(todoText ? [{role:'system', content:todoText}] : []));
         }
+        if (assembled.transportTail) {
+          var tailIndex = wireMessages.indexOf(assembled.transportTail);
+          if (tailIndex >= 0) wireMessages.splice(tailIndex, 1);
+          wireMessages.push(retryCount > 0 ? buildTransportTail(false, inlineTodo, true) : assembled.transportTail);
+        }
         if (window.MyChatAttachments) {
           // 协议消息是原样回传的数据，不允许附件占位符重写工具结果。
           var sourceMessages = wireMessages;
@@ -11994,7 +12026,7 @@
         }
         var body = { model: activeModel.id, messages: wireMessages, stream: isStreamMode };
         var tools = canUseAgent() && !agentForceSummary && retryCount === 0
-          ? agent.getToolsSchema(agentMode, agent.getPermissions(agentContext.owner), {isSubtask:false, todoEnabled:targetSubChat.todoEnabled === true}) : [];
+          ? agent.getToolsSchema(agentMode, agent.getPermissions(agentContext.owner), {isSubtask:false}) : [];
         roundToolNames = new Set(tools.map(function (tool) { return tool.function.name; }));
         roundOffersTools = roundToolNames.size > 0;
         if (roundOffersTools) {
@@ -12044,7 +12076,7 @@
 
       // 接力共用同一载体、通道锁与中止信号。
       while (true) {
-      var roundBase = stripAntiTruncateTag(accumulatedRawText);
+      var roundBase = accumulatedRawText;
       var roundBaseReasoning = reasoning;
       var roundToolFragments = new Map();
       var roundRawText = '';
@@ -12136,7 +12168,7 @@
         if (!roundToolFragments.size && (answer || reasoning) && !shouldHoldV4Recall(answer)) {
         task.waitText = '';
         // 非流式整体返回时同步写入会话数据（按保留设置回显预输入）
-        var fullParsed = setAssistantResponse(responseMsg, cleanV4Recall(stripAntiTruncateTag(stripChatTitle(answer))), reasoning);
+        var fullParsed = setAssistantResponse(responseMsg, cleanV4Recall(parseTransportTail(answer).text), reasoning);
         if (!fullParsed.inThink) responseMsg.content = withPrefill(responseMsg.content);
         session.updatedAt = Date.now();
         syncResponseView();
@@ -12234,7 +12266,7 @@
             // 工具轮可能先输出正文：仅预览，分类完成前不把这些片段写进会话。
             if (roundOffersTools) {
               var provisional = {};
-              var provisionalParsed = setAssistantResponse(provisional, cleanV4Recall(stripAntiTruncateTag(stripChatTitle(answer))), reasoning);
+              var provisionalParsed = setAssistantResponse(provisional, cleanV4Recall(parseTransportTail(answer).text), reasoning);
               if (!provisionalParsed.inThink) provisional.content = withPrefill(provisional.content);
               task.waitText = '';
               task.latestRender = provisional;
@@ -12249,7 +12281,7 @@
             task.waitText = '';
             // 关键：流式进行中就把最新内容与时间戳同步写入 localStorage
             // 勾选保留预输入时，气泡开头立刻显示预输入文本，后续内容在其后逐字追加
-            var streamParsed = setAssistantResponse(responseMsg, cleanV4Recall(stripAntiTruncateTag(stripChatTitle(answer))), reasoning);
+            var streamParsed = setAssistantResponse(responseMsg, cleanV4Recall(parseTransportTail(answer).text), reasoning);
             if (!streamParsed.inThink) responseMsg.content = withPrefill(responseMsg.content);
             session.updatedAt = Date.now();
             syncResponseView();
@@ -12491,7 +12523,7 @@
         // 排除本轮占位消息及后续楼层，绝不把哨兵回灌给主 AI。
         var v4History = targetMessages.slice(0, targetMessages.indexOf(assistantMsg));
         assembled = assembleRequestContext(session, v4History, params, cutoffUserIndex, summarizedFloorCursor, preparedPreset, retrievalTriggers, retrievalBookId, targetSubChatId, autoTitleTarget,
-          {extraRecallIds:v4ExtraRecallIds, forbidFurtherRecall:v4RecallDepth > 0, modeSystemText:modeSystemText});
+          {extraRecallIds:v4ExtraRecallIds, forbidFurtherRecall:v4RecallDepth > 0, modeSystemText:modeSystemText, inlineTodo:inlineTodo});
         requestMessages = assembled.apiMessages.concat(agentMessages);
         originalRequestMessages = requestMessages.slice();
         prefillPrefix = assembled.prefillPrefix;
@@ -12510,17 +12542,20 @@
         }
       }
       // 暗号优先于 finish_reason；stop 不能代替完整性验收。
-      var hasEndTag = /<mychat_end\/?>/.test(accumulatedRawText);
-      var visibleRoundText = stripAntiTruncateTag(stripChatTitle(roundText)).trim();
-      var visibleBody = splitLeadingThink(stripAntiTruncateTag(stripChatTitle(accumulatedRawText))).answer.trim();
-      if (params.antiTruncateEnabled && !task.controller.signal.aborted && hasEndTag) break;
+      var roundTransport = parseTransportTail(accumulatedRawText);
+      var visibleRoundText = parseTransportTail(roundText).text.trim();
+      var visibleBody = splitLeadingThink(roundTransport.text).answer.trim();
+      if (params.antiTruncateEnabled && !task.controller.signal.aborted && roundTransport.hasEndTag) break;
       if (retryCount > 0 && !visibleRoundText && !task.controller.signal.aborted) break;
       var mayContinue = params.antiTruncateEnabled && !task.controller.signal.aborted &&
-        retryCount < maxRetries && !!visibleBody && !isLikelyModelRefusal(accumulatedRawText);
+        retryCount < maxRetries && !!visibleBody && !isLikelyModelRefusal(visibleBody);
       if (!mayContinue) {
         if (roundError) throw roundError;
         break;
       }
+      continuedTitle = continuedTitle || roundTransport.title;
+      continuedTodoUpdate = roundTransport.todoUpdate || continuedTodoUpdate;
+      accumulatedRawText = roundTransport.text;
       retryCount++;
       var continuationText = '正在自动续写 (第 ' + retryCount + '/' + maxRetries + ' 次)...';
       if (memModule && memModule.createHudTask && memModule.updateHudTask) {
@@ -12529,7 +12564,7 @@
       }
       requestMessages = originalRequestMessages.concat([
         { role: 'assistant', content: accumulatedRawText },
-        { role: 'user', content: '[系统续写指令] 你刚才的回复在传输中途意外中断，未能完整输出结束标记。注意：当前属于同一条回复的断流续传，绝非新一轮对话！请无视预设中针对“新回复开头”的格式要求，严禁重新输出任何开头思维链（如 <thinking> 等）、状态栏或前置标签，直接紧接你上一条回复的最后一个字无缝继续往下写（严禁重复前文，严禁道歉或解释），并在全部内容彻底写完后，于最末尾附带 <mychat_end/> 结束标记。' }
+        { role: 'user', content: '[系统续写指令] 你刚才的回复在传输中途意外中断，未能完整输出结束标记。注意：当前属于同一条回复的断流续传，绝非新一轮对话！请无视预设中针对“新回复开头”的格式要求，严禁重新输出任何开头思维链（如 <thinking> 等）、状态栏或前置标签，直接紧接你上一条回复的最后一个字无缝继续往下写（严禁重复前文，严禁道歉或解释）。' }
       ]);
       if (isStreamMode && task.isViewingTarget()) bubble.classList.add('streaming');
       }
@@ -12602,10 +12637,11 @@
         nonStreamTimer = null;
       }
 
-      // 完整响应先提取标题，再剥离标签；失败 / 中止仅清理正文，不提交起名。
-      var titleMatch = autoTitleTarget && answer.match(/<chat_title>([\s\S]*?)<\/chat_title>/);
-      var generatedTitle = titleMatch ? titleMatch[1].trim().replace(/[\r\n]+/g, '') : '';
-      answer = cleanV4Recall(stripAntiTruncateTag(stripChatTitle(answer)));
+      // 失败或中止只清理正文，不提交起名或待办。
+      var finalTransport = parseTransportTail(answer);
+      var generatedTitle = (continuedTitle || finalTransport.title).trim().replace(/[\r\n]+/g, '');
+      var inlineTodoUpdate = finalTransport.todoUpdate || continuedTodoUpdate;
+      answer = cleanV4Recall(finalTransport.text);
       if (autoTitleTarget && !task.error && !task.controller.signal.aborted &&
           getSession(session.id) === targetSession &&
           session.subChats.indexOf(opts.targetSubChat) !== -1 &&
@@ -12651,7 +12687,7 @@
         answer = responseMsg.content;
       }
 
-      responseMsg.content = cleanV4Recall(stripAntiTruncateTag(responseMsg.content));
+      responseMsg.content = cleanV4Recall(parseTransportTail(responseMsg.content).text);
 
       // 仅提交冻结目标；结束或失败都保留用户选择。
       if (targetSwipeIndex !== null && Array.isArray(assistantMsg.swipes)) {
@@ -12727,6 +12763,15 @@
       session.updatedAt = Date.now();
       var targetSub = session.subChats.find(function (sub) { return sub.id === targetSubChatId; });
       if (targetSub) targetSub.updatedAt = session.updatedAt;
+      if (inlineTodo && inlineTodoUpdate && !task.error && !task.controller.signal.aborted &&
+          agent.applyInlineTodoUpdate && getSession(session.id) === targetSession && targetSub === targetSubChat &&
+          getSubChatMessages(session, targetSubChatId) === targetMessages) {
+        var todoArgs;
+        try { todoArgs = JSON.parse(inlineTodoUpdate); } catch (_) { /* 无效尾注不影响正文保存。 */ }
+        if (todoArgs && agent.applyInlineTodoUpdate(todoArgs, {owner:targetSubChat, mode:agentMode, signal:task.controller.signal}).ok && agent.mountTodoCard) {
+          agent.mountTodoCard(task.isViewingTarget() ? bubble : null, targetSubChat, assistantMsg, responseMsg, true);
+        }
+      }
       flushSave();
       touchLastModified(); // AI 回复完成属于全局修改，刷新同步时间戳
 

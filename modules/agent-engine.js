@@ -174,9 +174,9 @@
   function getToolsSchema(targetMode, permissions, options) {
     var key = String(targetMode === undefined ? mode : targetMode || '').toLowerCase();
     var agentMode = key === 'ask' || key === 'code';
+    if (!agentMode) return [];
     var isSubtask = !!(options && options.isSubtask === true);
-    var todoEnabled = !isSubtask && (agentMode || (key === 'normal' && options && options.todoEnabled === true));
-    if (!agentMode && !todoEnabled) return [];
+    var todoEnabled = !isSubtask;
     var perms = normalizePermissions(permissions);
     function definition(name, description, properties, required) {
       return { type: 'function', function: { name: name, description: description, parameters: {
@@ -436,10 +436,10 @@
     return false;
   }
 
-  function updateTodoList(args, context) {
+  function updateTodoList(args, context, inline) {
     var sub = owner();
     if (!sub || !context || context.owner !== sub || context.mode !== mode || context.isSubtask ||
-        (context.signal && context.signal.aborted) || (mode === 'Normal' && sub.todoEnabled !== true)) {
+        (context.signal && context.signal.aborted) || (mode === 'Normal' ? !inline || sub.todoEnabled !== true : inline)) {
       return {ok:false, message:'待办工具不可用'};
     }
     if (!args || !['replace', 'clear'].includes(args.action) || (args.action === 'replace' &&
@@ -1069,6 +1069,7 @@
     executeTool: executeTool,
     execute: execute,
     todoRules: TODO_RULES,
+    applyInlineTodoUpdate: function (args, context) { return updateTodoList(args, context, true); },
     getTodoSystemBlock: getTodoSystemBlock,
     mountTodoCard: mountTodoCard,
     setTodoEnabled: function (sub, enabled) { return saveTodoField(sub, 'todoEnabled', enabled === true); },
