@@ -1297,6 +1297,16 @@ body.dark-mode .agent-approval-btn.is-approve { color: #5ad1aa; }
 body.dark-mode .agent-approval-btn.is-reject { color: #ff8b94; }
 .agent-approval-btn:disabled { opacity: .45; cursor: not-allowed; }
 .agent-subtask-card { border-style: dashed; }
+.agent-todo-card { display: block; }
+.agent-feature-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.agent-feature-icon { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-width: 26px; min-height: 26px; padding: 4px; border: 0; border-radius: 6px; background: transparent; color: var(--text-muted); cursor: pointer; font: inherit; }
+.agent-feature-icon:hover { background: #8882; color: var(--text); }
+.agent-todo-card ul { list-style: none; margin: 0; padding: 0; max-height: 220px; overflow: auto; }
+.agent-todo-card li { display: flex; align-items: flex-start; gap: 6px; padding: 3px 0; overflow-wrap: anywhere; }
+.agent-todo-card li svg { display: block; }
+.agent-todo-card li[data-status="pending"] > :first-child { color: var(--text-muted); }
+.agent-todo-card li[data-status="done"] > :first-child { color: #21834e; }
+.agent-todo-card li[data-status="in_progress"] > :first-child { color: #377de0; }
 .agent-subtask-card[data-state="running"] .agent-approval-summary { max-height: 3.4em; }
 
 /* ===================================================================
@@ -6958,6 +6968,14 @@ body:not(.dark-mode) .plugin-dialogue-quote { color: #c2410c; }
 .agent-mode-capsule button:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
 .agent-mode-capsule button + button { border-left: 1px solid var(--border); color: var(--text-muted); }
 .agent-mode-capsule .agent-mode-switch { color: var(--text-muted); }
+#pin-manager-btn { position: relative; }
+#pin-manager-btn:disabled { opacity: .45; cursor: default; }
+.pin-manager-badge { position: absolute; top: 1px; right: 1px; min-width: 12px; padding: 0 2px; border-radius: 7px; background: var(--text); color: var(--panel); font-size: 9px; line-height: 12px; text-align: center; pointer-events: none; }
+#pin-manager-panel { position: fixed; z-index: 46; right: auto; bottom: auto; box-sizing: border-box; width: 244px; max-width: calc(100vw - 24px); overflow: auto; padding: 9px; font-size: 12px; }
+#pin-manager-panel[hidden], .pin-manager-badge[hidden] { display: none; }
+.pin-manager-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 2px; padding: 5px 0; border-bottom: 1px solid var(--border); }
+.pin-manager-row > div { overflow-wrap: anywhere; }
+.pin-manager-clear { margin-top: 4px; }
 .agent-mode-capsule[data-mode="Ask"] .agent-mode-switch { color: #2468bb; }
 .agent-mode-capsule[data-mode="Code"] .agent-mode-switch { color: #a84c13; }
 body.dark-mode .agent-mode-capsule[data-mode="Ask"] .agent-mode-switch { color: #7bb7ff; }

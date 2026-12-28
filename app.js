@@ -1309,6 +1309,9 @@
       }
       return true;
     },
+    getAgentPins: getAgentPins,
+    removeAgentPins: removeAgentPins,
+    jumpToAgentPin: jumpToAgentPin,
     // Agent 获取当前子对话身份；工作区与权限直接落在 subChat 字段并随会话持久化。
     getActiveSubChatForAgent: function () {
       var session = getCurrentSession();
@@ -4985,6 +4988,44 @@
     return pinnedMessageIds[sessionId] || [];
   }
 
+  function getAgentPins(sub) {
+    var session = getCurrentSession();
+    if (!sub || !session || getActiveSubChat(session) !== sub) return [];
+    var ids = new Set(getPinnedMessageIds(session.id));
+    if (!ids.size) return [];
+    var pins = [];
+    session.messages.forEach(function (msg, index) {
+      if (!msg || !ids.has(msg.id) || msg._pending || msg.generationError ||
+          (msg.role !== 'user' && msg.role !== 'assistant')) return;
+      var content = typeof msg.content === 'string' ? msg.content : '';
+      if (msg.role === 'assistant') content = stripLeadingThink(content);
+      var chars = Array.from(content.replace(/\s+/g, ' ').trim());
+      pins.push({id:msg.id, floor:index + 1, role:msg.role, summary:chars.slice(0, 40).join('') + (chars.length > 40 ? '…' : '')});
+    });
+    return pins;
+  }
+
+  function removeAgentPins(sub, messageId) {
+    var session = getCurrentSession();
+    var remove = new Set(getAgentPins(sub).filter(function (pin) {
+      return messageId === undefined || pin.id === messageId;
+    }).map(function (pin) { return pin.id; }));
+    if (!session || !remove.size) return false;
+    return savePinnedMessageIds(session.id, getPinnedMessageIds(session.id).filter(function (id) { return !remove.has(id); }));
+  }
+
+  function jumpToAgentPin(sub, messageId) {
+    var pin = getAgentPins(sub).find(function (item) { return item.id === messageId; });
+    if (!pin) return false;
+    renderMessages({noScroll:true});
+    var row = ensureMessageRendered(pin.floor - 1);
+    if (!row) return false;
+    var area = els.chatArea;
+    userScrolledUp = true;
+    area.scrollTop += row.getBoundingClientRect().top - area.getBoundingClientRect().top - area.clientTop;
+    return true;
+  }
+
   function togglePinnedMessage(session, msg) {
     if (!session || !msg || msg._pending || msg.generationError || !session.messages.includes(msg)) return;
     var oldId = msg.id;
@@ -4997,15 +5038,20 @@
       }
     }
     var ids = new Set(getPinnedMessageIds(session.id));
-    var next = Object.assign(Object.create(null), pinnedMessageIds);
     if (ids.has(msg.id)) ids.delete(msg.id);
     else ids.add(msg.id);
-    if (ids.size) next[session.id] = Array.from(ids);
-    else delete next[session.id];
+    savePinnedMessageIds(session.id, Array.from(ids));
+  }
+
+  function savePinnedMessageIds(sessionId, ids) {
+    var next = Object.assign(Object.create(null), pinnedMessageIds);
+    if (ids.length) next[sessionId] = ids;
+    else delete next[sessionId];
     try { localStorage.setItem(STATE_STORAGE.pinnedMessageIds, JSON.stringify(next)); }
-    catch (_) { showToast('钉选保存失败'); return; }
+    catch (_) { showToast('钉选保存失败'); return false; }
     pinnedMessageIds = next;
     refreshMemoryContext();
+    return true;
   }
 
   /**
@@ -5746,6 +5792,11 @@
 
   function bindRenderedMessage(row, session, msg) {
     if (els.chatArea._messageResizeObserver) els.chatArea._messageResizeObserver.observe(row);
+    var agent = window.MyChatAgent;
+    if (agent && agent.mountTodoCard && msg.role === 'assistant') {
+      var response = Array.isArray(msg.swipes) && msg.swipes.length ? msg.swipes[normalizeSwipeIndex(msg)] : msg;
+      agent.mountTodoCard(row.querySelector('.bubble'), getActiveSubChat(session), msg, response);
+    }
     var task = activeGenerationMap.get(generationKey(session.id, getActiveSubChatId(session)));
     if (!task || task.finished || task.assistantMsg !== msg) return;
     var bubble = row.querySelector('.bubble');
@@ -5811,6 +5862,7 @@
 
   function renderMessages(options) {
     applyChatAppearance();
+    window.dispatchEvent(new Event('mychat-pins-changed'));
     refreshCurrentChatTitle();
     if (!els.chatArea) return;
     var opts = options && typeof options === 'object' ? options : {};
@@ -7342,6 +7394,12 @@
    */
   function refreshQuickParamsPanel() {
     var session = getCurrentSession();
+    var todoSwitch = document.getElementById('qp-todo-enabled');
+    if (todoSwitch) {
+      var sub = session && getActiveSubChat(session);
+      todoSwitch.checked = !!(sub && sub.todoEnabled === true);
+      todoSwitch.disabled = !sub;
+    }
     var params = getSessionParams(session);
     fillParamInputs(getQuickParamsInputs(), params);
     refreshQuickParamsButton(session);
@@ -10705,6 +10763,9 @@
     // 传入 session 使 {{char}} / {{user}} 宏变量在发往 API 前落地为真实名称
     // 先按原模块顺序赋值，再展开预设和历史读取，禁止按角色分组后重复执行赋值。
     var pinned = collectPinnedReferences(session, targetMessages || [], cutoffUserIndex);
+    var todoOwner = (session.subChats || []).find(function (sub) { return sub.id === targetSubChatId; });
+    var todoAgent = window.MyChatAgent;
+    var todoText = todoAgent && todoAgent.getTodoSystemBlock ? todoAgent.getTodoSystemBlock(todoOwner) : '';
     var requestMessages = buildApiMessages(
       targetMessages,
       params.contextLimit,
@@ -10773,7 +10834,7 @@
         role: 'system',
         content: replaceMacros(mergedSystemPrompt, session)
       };
-      if (pinned.text || memoryV4Injection || memoryOptions && memoryOptions.modeSystemText) mainSystemMessage._v4MainSystem = true;
+      if (pinned.text || todoText || memoryV4Injection || memoryOptions && memoryOptions.modeSystemText) mainSystemMessage._v4MainSystem = true;
       requestMessages.unshift(mainSystemMessage);
     }
 
@@ -10873,7 +10934,7 @@
 
     var modeSystemText = memoryOptions && memoryOptions.modeSystemText;
     var v4MainIndex = -1;
-    if ((pinned.text || memoryV4Injection || modeSystemText) && mainSystemMessage) {
+    if ((pinned.text || todoText || memoryV4Injection || modeSystemText) && mainSystemMessage) {
       v4MainIndex = requestMessages.findIndex(function (msg) {
         return msg === mainSystemMessage || msg._v4MainSystem === true ||
           (msg.role === 'system' && msg.content === mainSystemMessage.content);
@@ -10899,8 +10960,10 @@
       }
     }
     if (pinned.text) requestMessages.splice(v4MainIndex + 1, 0, {role:'system', content:pinned.text});
-    if (pinned.text || memoryV4Injection || modeSystemText) requestMessages.forEach(function (msg) { delete msg._v4MainSystem; });
-    return {apiMessages:requestMessages, history:includedHistory, memoryV4:memoryV4Injection && memoryV4Injection.metadata, systemPromptChars:mergedSystemPrompt.length + (modeSystemText ? modeSystemText.length : 0), prefillPrefix:prefillPrefix, triggeredEntryNames:triggeredEntryNames, triggeredEntries:triggeredEntryDetails, injectedEntries:ctxResult && ctxResult.injectedEntries || []};
+    var todoIndex = v4MainIndex + (pinned.text ? 2 : 1);
+    if (todoText) requestMessages.splice(todoIndex, 0, {role:'system', content:todoText});
+    if (pinned.text || todoText || memoryV4Injection || modeSystemText) requestMessages.forEach(function (msg) { delete msg._v4MainSystem; });
+    return {apiMessages:requestMessages, history:includedHistory, todoIndex:todoIndex, hasTodoBlock:!!todoText, memoryV4:memoryV4Injection && memoryV4Injection.metadata, systemPromptChars:mergedSystemPrompt.length + (modeSystemText ? modeSystemText.length : 0), prefillPrefix:prefillPrefix, triggeredEntryNames:triggeredEntryNames, triggeredEntries:triggeredEntryDetails, injectedEntries:ctxResult && ctxResult.injectedEntries || []};
   }
 
   function isDefaultSubChatTitle(t) {
@@ -11323,6 +11386,20 @@
     return normalized;
   }
 
+  // 按已发出的工具结果倒数两步；只替换请求副本，不修改工具痕迹。
+  function foldAgentToolHistory(messages) {
+    var remaining = 2;
+    var wire = messages.slice();
+    for (var i = wire.length - 1; i >= 0; i--) {
+      var msg = wire[i];
+      if (msg.role !== 'tool') continue;
+      if (remaining-- > 0 || typeof msg.content !== 'string' || msg.content.length <= 400) continue;
+      var toolName = String(msg.name || '未知工具').replace(/\s+/g, ' ');
+      wire[i] = Object.assign({}, msg, {content:'[已折叠历史工具输出：' + toolName + ' | 原文长度约 ' + msg.content.length + ' 字，如需细节请重新调用工具查看]'});
+    }
+    return wire;
+  }
+
   async function runAgentSubtask(options) {
     var task = options.task;
     var bubble = options.bubble;
@@ -11414,7 +11491,7 @@
         setProgress('子任务执行中（第 ' + (steps + 1) + ' 步）...');
 
         var offerTools = offeredNames.size > 0 && !forceSummary && steps < maxSteps;
-        var body = { model: model.id, messages: localMessages, stream: false };
+        var body = { model: model.id, messages: foldAgentToolHistory(localMessages), stream: false };
         if (offerTools) {
           body.tools = schemas;
           body.tool_choice = 'auto';
@@ -11607,16 +11684,18 @@
     // 原生协议只接收模式提示词，不宣告尚未适配的工具消息。
     var agent = window.MyChatAgent;
     var agentMode = agent && agent.getMode();
-    var agentContext = agentMode && agentMode.toLowerCase() !== 'normal' && targetSubChat &&
-      window.MyChat.getActiveSubChatForAgent() === targetSubChat
-      ? { owner: targetSubChat, mode: agentMode, signal: task.controller.signal, runtime: agent.getRuntimeConfig() } : null;
     var agentToolProtocol = activeProvider.apiType !== 'anthropic' && activeProvider.apiType !== 'gemini';
+    var normalAgentMode = agentMode && agentMode.toLowerCase() === 'normal';
+    var agentContext = agentMode && targetSubChat && window.MyChat.getActiveSubChatForAgent() === targetSubChat &&
+      (!normalAgentMode || (agentToolProtocol && targetSubChat.todoEnabled === true))
+      ? { owner: targetSubChat, mode: agentMode, signal: task.controller.signal, runtime: agent.getRuntimeConfig() } : null;
     var agentStepLimit = agentContext ? agentContext.runtime.maxSteps : 12;
     var agentErrorLimit = agentContext ? agentContext.runtime.maxConsecutiveErrors : 3;
     var agentStepCount = 0, consecutiveToolErrors = 0, agentForceSummary = false;
     var agentMessages = [], toolTraceRecords = [];
     var canUseAgent = function () {
-      return agentToolProtocol && !!agentContext && window.MyChat.getActiveSubChatForAgent() === targetSubChat && agent.getMode() === agentMode;
+      return agentToolProtocol && !!agentContext && window.MyChat.getActiveSubChatForAgent() === targetSubChat &&
+        agent.getMode() === agentMode && (!normalAgentMode || targetSubChat.todoEnabled === true);
     };
     var params = getSessionParams(session, targetSubChat);
     // 安全阀只受全局设置控制，新老子对话均忽略历史副本中的次数。
@@ -11679,12 +11758,13 @@
         .replace(/<(?:c|ch|cha|chat|chat_|chat_t|chat_ti|chat_tit|chat_titl|chat_title)?$/, '');
     };
     var modeSystemText = '';
-    if (agentContext && window.MyChat.getActiveSubChatForAgent() === targetSubChat && agent.getMode() === agentMode) {
+    if (agentContext && !normalAgentMode && window.MyChat.getActiveSubChatForAgent() === targetSubChat && agent.getMode() === agentMode) {
       modeSystemText = await agent.buildModeSystemInjection(agentContext);
       if (task.controller.signal.aborted) return;
       if (getSession(session.id) !== targetSession || getSubChatMessages(targetSession, targetSubChatId) !== targetMessages) return;
       if (window.MyChat.getActiveSubChatForAgent() !== targetSubChat || agent.getMode() !== agentMode) modeSystemText = '';
     }
+    if (canUseAgent() && agent.todoRules) modeSystemText = [modeSystemText, agent.todoRules].filter(Boolean).join('\n\n');
     var v4RecallDepth = 0;
     var v4ExtraRecallIds = [];
     var assembled = assembleRequestContext(session, targetMessages, params, cutoffUserIndex, summarizedFloorCursor, preparedPreset, retrievalTriggers, retrievalBookId, targetSubChatId, autoTitleTarget, {extraRecallIds:opts.extraRecallIds, forbidFurtherRecall:opts.forbidFurtherRecall, modeSystemText:modeSystemText});
@@ -11892,24 +11972,33 @@
       var res;
 
       var roundOffersTools = false;
+      var roundToolNames = new Set();
       // 组装请求体：数值参数仅在用户填写时下发，留空绝不发送该字段
       var buildRequestBody = function (withUsage) {
-        var wireMessages = requestMessages;
+        var wireMessages = foldAgentToolHistory(requestMessages);
+        if (agent && agent.getTodoSystemBlock) {
+          var todoText = agent.getTodoSystemBlock(targetSubChat);
+          wireMessages.splice(assembled.todoIndex, assembled.hasTodoBlock ? 1 : 0,
+            ...(todoText ? [{role:'system', content:todoText}] : []));
+        }
         if (window.MyChatAttachments) {
           // 协议消息是原样回传的数据，不允许附件占位符重写工具结果。
-          var attachmentInput = requestMessages.map(function (msg) {
+          var sourceMessages = wireMessages;
+          var attachmentInput = sourceMessages.map(function (msg) {
             return msg.role === 'tool' || msg.tool_calls ? { role: msg.role, content: null } : msg;
           });
           wireMessages = window.MyChatAttachments.toWire(attachmentInput, targetMessages, {provider:activeProvider, model:activeModel})
             .map(function (msg, index) {
-              return attachmentInput[index] === requestMessages[index] ? msg : requestMessages[index];
+              return attachmentInput[index] === sourceMessages[index] ? msg : sourceMessages[index];
             });
         }
         var body = { model: activeModel.id, messages: wireMessages, stream: isStreamMode };
-        roundOffersTools = canUseAgent() && !agentForceSummary && retryCount === 0;
+        var tools = canUseAgent() && !agentForceSummary && retryCount === 0
+          ? agent.getToolsSchema(agentMode, agent.getPermissions(agentContext.owner), {isSubtask:false, todoEnabled:targetSubChat.todoEnabled === true}) : [];
+        roundToolNames = new Set(tools.map(function (tool) { return tool.function.name; }));
+        roundOffersTools = roundToolNames.size > 0;
         if (roundOffersTools) {
-          var roundPerms = typeof agent.getPermissions === 'function' ? agent.getPermissions(agentContext.owner) : null;
-          body.tools = agent.getToolsSchema(agentMode, roundPerms, { isSubtask: false });
+          body.tools = tools;
           body.tool_choice = 'auto';
         }
 
@@ -12258,6 +12347,7 @@
               if (!canUseAgent()) throw new Error('工具上下文已变更');
               agentStepCount++;
               try {
+                if (!roundToolNames.has(fnName)) throw new Error('工具未在本轮开启');
                 var parsedArgs;
                 try { parsedArgs = JSON.parse(tc.function.arguments); }
                 catch (_) { throw new Error('工具参数不是有效的 JSON'); }
@@ -12326,6 +12416,9 @@
                       if (approvalCard) updateAgentApprovalCard(approvalCard, 'error', '失败');
                       task.approvalCard = null;
                       throw new Error(toolResult && toolResult.message || '工具执行失败');
+                    }
+                    if (fnName === 'update_todo_list' && agent.mountTodoCard) {
+                      agent.mountTodoCard(task.isViewingTarget() ? bubble : null, targetSubChat, assistantMsg, responseMsg, true);
                     }
                     if (approvalCard) updateAgentApprovalCard(approvalCard, 'approved', '已完成');
                     task.approvalCard = null;
@@ -14387,11 +14480,25 @@
       });
     }
 
+    window.addEventListener('mychat-agent-todo-changed', function (e) {
+      if (e.detail === window.MyChat.getActiveSubChatForAgent()) refreshMemoryContext();
+    });
     // 面板内任意输入或开关变化：实时自动保存到当前会话
     if (els.quickParamsPanel) {
       ['input', 'change'].forEach(function (evtName) {
         els.quickParamsPanel.addEventListener(evtName, function (e) {
           if (!e.target || e.target === els.quickParamsPanel) return;
+          if (e.target.id === 'qp-todo-enabled') {
+            if (e.type === 'change') {
+              var agent = window.MyChatAgent;
+              var sub = window.MyChat.getActiveSubChatForAgent();
+              if (!agent || !agent.setTodoEnabled(sub, e.target.checked)) {
+                e.target.checked = !!(sub && sub.todoEnabled === true);
+                showToast('待办设置保存失败');
+              }
+            }
+            return;
+          }
           // 开关只在 change 时提交，避免 input / change 重复持久化。
           if (e.target === els.qpAntiTruncate && e.type !== 'change') return;
           if (e.target === els.qpDynamicContext) {

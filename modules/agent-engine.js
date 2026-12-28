@@ -24,6 +24,9 @@
       body: JSON.stringify(body)
     });
   }
+  var TODO_TOOL = 'update_todo_list';
+  var TODO_STATUSES = ['pending', 'in_progress', 'done'];
+  var TODO_RULES = '拆解多步骤任务时，用 update_todo_list 的 replace 写入完整清单；每推进或完成一步，必须用 replace 同步更新对应项状态。全部完成或用户切换全新话题、任务时，必须主动调用 clear 清空旧清单，或用 replace 彻底替换为新任务清单，不得保留过时任务。';
   var modes = ['Normal', 'Ask', 'Code'];
   var modeLabels = { Normal: '普通', Ask: '只读', Code: '代码' };
   var readTools = Object.freeze(['list_files', 'read_file', 'search_files']);
@@ -170,15 +173,17 @@
   }
   function getToolsSchema(targetMode, permissions, options) {
     var key = String(targetMode === undefined ? mode : targetMode || '').toLowerCase();
-    if (key !== 'ask' && key !== 'code') return [];
-    var perms = normalizePermissions(permissions);
+    var agentMode = key === 'ask' || key === 'code';
     var isSubtask = !!(options && options.isSubtask === true);
+    var todoEnabled = !isSubtask && (agentMode || (key === 'normal' && options && options.todoEnabled === true));
+    if (!agentMode && !todoEnabled) return [];
+    var perms = normalizePermissions(permissions);
     function definition(name, description, properties, required) {
       return { type: 'function', function: { name: name, description: description, parameters: {
         type: 'object', properties: properties, required: required || [], additionalProperties: false
       } } };
     }
-    var schemas = [
+    var schemas = agentMode ? [
       definition('list_files', '列出授权工作区中指定目录的直接子项。', {
         dirPath: { type: 'string', description: '相对工作区的目录路径，省略时列出根目录。', default: '.', maxLength: 2048 }
       }, []),
@@ -188,7 +193,7 @@
       definition('search_files', '在授权工作区内搜索文本，按区分大小写的字面关键词匹配。', {
         query: { type: 'string', description: '非空单行关键词，不是正则表达式。', minLength: 1, maxLength: 256 }
       }, ['query'])
-    ];
+    ] : [];
     if (key === 'code') {
       schemas.push(
         definition('write_file', '向授权工作区内的指定相对路径写入 UTF-8 文本文件（不存在则创建，存在则覆盖）。', {
@@ -207,7 +212,18 @@
         }, ['command'])
       );
     }
-    if (!isSubtask && perms.subtaskEnabled === true) {
+    if (todoEnabled) {
+      schemas.push(definition(TODO_TOOL, TODO_RULES, {
+        action: { type: 'string', enum: ['replace', 'clear'] },
+        items: { type: 'array', maxItems: 50, description: 'replace 时必填；clear 时可省略。', items: {
+          type: 'object', required: ['text', 'status'], additionalProperties: false, properties: {
+            text: { type: 'string', minLength: 1, maxLength: 500 },
+            status: { type: 'string', enum: TODO_STATUSES.slice() }
+          }
+        } }
+      }, ['action']));
+    }
+    if (agentMode && !isSubtask && perms.subtaskEnabled === true) {
       schemas.push(definition('delegate_subtask',
         key === 'ask' ? '派发后台子任务执行独立目标。主对话为只读模式时子任务固定为 ask 只读模式，禁止升级为 code。'
           : '派发后台子任务执行独立目标，可指定 ask 只读或 code 代码模式。', {
@@ -219,6 +235,7 @@
     return schemas;
   }
   function needsApproval(toolName, permissions) {
+    if (toolName === TODO_TOOL) return false;
     var perms = normalizePermissions(permissions);
     if (readTools.includes(toolName)) return !perms.autoApproveRead;
     if (writeTools.includes(toolName)) return !perms.autoApproveWrite;
@@ -403,7 +420,47 @@
       active.controller.abort();
     }
   }
+  function readTodoList(sub) {
+    return (sub && Array.isArray(sub.agentTodoList) ? sub.agentTodoList : []).slice(0, 50).filter(function (item) {
+      return item && typeof item.id === 'string' && typeof item.text === 'string' && TODO_STATUSES.includes(item.status);
+    });
+  }
+
+  function saveTodoField(sub, field, value) {
+    if (!sub || owner() !== sub) return false;
+    var previous = sub[field];
+    sub[field] = value;
+    if (host.persistAgentSubChat(sub)) return true;
+    if (previous === undefined) delete sub[field];
+    else sub[field] = previous;
+    return false;
+  }
+
+  function updateTodoList(args, context) {
+    var sub = owner();
+    if (!sub || !context || context.owner !== sub || context.mode !== mode || context.isSubtask ||
+        (context.signal && context.signal.aborted) || (mode === 'Normal' && sub.todoEnabled !== true)) {
+      return {ok:false, message:'待办工具不可用'};
+    }
+    if (!args || !['replace', 'clear'].includes(args.action) || (args.action === 'replace' &&
+        (!Array.isArray(args.items) || args.items.length > 50 || args.items.some(function (item) {
+          return !item || typeof item.text !== 'string' || !item.text.trim() || item.text.length > 500 || !TODO_STATUSES.includes(item.status);
+        })))) return {ok:false, message:'待办参数无效'};
+    var previous = readTodoList(sub);
+    var items = args.action === 'clear' ? [] : args.items.map(function (item) {
+      var text = item.text.trim();
+      var matched = previous.findIndex(function (old) { return old.text === text; });
+      var id = matched >= 0 ? previous.splice(matched, 1)[0].id : 'todo_' + Date.now().toString(36) + '_' + (++todoSerial);
+      return { id: id, text: text, status: item.status };
+    });
+    if (!saveTodoField(sub, 'agentTodoList', items)) return {ok:false, message:'待办保存失败'};
+    notifyTodoChanged(sub);
+    return {ok:true, data:{ok:true, action:args.action, count:items.length}};
+  }
+
   async function executeTool(tool, args, context) {
+    // 本地白板不读取工作区，也不会落入代理路由。
+    if (tool === TODO_TOOL) return updateTodoList(args, context);
     if (context && !contextStillValid(context)) {
       return result('STALE_CONTEXT', allTools.includes(tool) ? tool : '');
     }
@@ -473,11 +530,194 @@
   }
 
   function execute(tool, args, context) {
-    return allTools.includes(tool) ? executeTool(tool, args, context) : result('UNKNOWN_TOOL', '');
+    return tool === TODO_TOOL || allTools.includes(tool) ? executeTool(tool, args, context) : result('UNKNOWN_TOOL', '');
   }
 
+  var todoSerial = 0;
+  var todoTargets = new WeakMap();
+  var pinButton, pinBadge, pinPanel, pinOwner;
+  var featureIcons = {
+    pin: 'M16 3l5 5-4 2-2 5-3 3-6-6 3-3 5-2zM9 15l-5 5',
+    jump: 'M7 17L17 7M7 7h10v10', cross: 'M6 6l12 12M18 6L6 18',
+    clear: 'M4 7h16M10 7V4h4v3M6 7l1 13h10l1-13M10 10v7M14 10v7',
+    done: 'M4 12l5 5L20 6', in_progress: 'M12 4a8 8 0 1 1-8 8M12 8v4l2 2', pending: 'M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0z'
+  };
   function svg(name) {
-    return '<svg width="16" height="16" viewBox="' + (name === 'menu' ? '-2 1 28 28' : '0 0 24 24') + '" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' + icons[name] + '"></path></svg>';
+    return '<svg width="16" height="16" viewBox="' + (name === 'menu' ? '-2 1 28 28' : '0 0 24 24') + '" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' + (featureIcons[name] || icons[name]) + '"></path></svg>';
+  }
+
+  function notifyTodoChanged(sub) {
+    window.dispatchEvent(new CustomEvent('mychat-agent-todo-changed', {detail:sub}));
+  }
+
+  function getTodoSystemBlock(sub) {
+    var list = readTodoList(sub);
+    return list.length ? '<active_todo_list>\n' + JSON.stringify(list).replace(/[<>&]/g, function (char) {
+      return '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0');
+    }) + '\n</active_todo_list>' : '';
+  }
+
+  function mountTodoCard(bubble, sub, message, response, claim) {
+    if (!sub || !message || !Array.isArray(sub.messages)) return;
+    var target = todoTargets.get(sub);
+    if (claim) {
+      if (target && target.bubble && target.bubble !== bubble) target.bubble.querySelector('.agent-todo-card')?.remove();
+      target = {message:message, response:response, bubble:bubble};
+      todoTargets.set(sub, target);
+    }
+    if (!bubble) return;
+    var list = readTodoList(sub);
+    var card = bubble.querySelector('.agent-todo-card');
+    var stillExists = target && sub.messages.includes(target.message) &&
+      (target.response === target.message || target.message.swipes?.includes(target.response));
+    var ownsCard = stillExists ? target.message === message && target.response === response :
+      list.length && sub.messages.findLast(function (msg) { return msg.role === 'assistant' && (!msg._pending || msg.content); }) === message;
+    if (!list.length || !ownsCard) {
+      if (card) card.remove();
+      return;
+    }
+    todoTargets.set(sub, {message:message, response:response, bubble:bubble});
+    if (!card) {
+      card = document.createElement('section');
+      card.className = 'agent-approval-card agent-todo-card';
+      bubble.appendChild(card);
+    }
+    var head = document.createElement('div');
+    head.className = 'agent-feature-head';
+    var title = document.createElement('strong');
+    title.textContent = '任务待办 ' + list.filter(function (item) { return item.status === 'done'; }).length + '/' + list.length;
+    var clear = button('clear', '清空清单', 'agent-feature-icon');
+    clear.onclick = function () {
+      if (owner() !== sub) return;
+      if (!saveTodoField(sub, 'agentTodoList', [])) return host.showToast('待办保存失败');
+      card.remove();
+      notifyTodoChanged(sub);
+    };
+    head.append(title, clear);
+    var rows = document.createElement('ul');
+    var labels = {pending:'待办', in_progress:'进行中', done:'已完成'};
+    list.forEach(function (item) {
+      var row = document.createElement('li');
+      row.dataset.status = item.status;
+      var icon = document.createElement('span');
+      icon.setAttribute('role', 'img');
+      icon.setAttribute('aria-label', labels[item.status]);
+      icon.title = labels[item.status];
+      icon.innerHTML = svg(item.status);
+      var text = document.createElement('span');
+      text.textContent = item.text;
+      row.append(icon, text);
+      rows.appendChild(row);
+    });
+    card.replaceChildren(head, rows);
+  }
+
+  function closePins(restoreFocus) {
+    if (!pinPanel || pinPanel.hidden) return;
+    pinPanel.hidden = true;
+    pinButton.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) pinButton.focus({preventScroll:true});
+  }
+
+  function positionPins() {
+    if (!pinPanel || pinPanel.hidden) return;
+    var viewport = window.visualViewport;
+    var left = viewport ? viewport.offsetLeft : 0;
+    var top = viewport ? viewport.offsetTop : 0;
+    var width = viewport ? viewport.width : window.innerWidth;
+    var height = viewport ? viewport.height : window.innerHeight;
+    var anchor = pinButton.getBoundingClientRect();
+    pinPanel.style.maxWidth = Math.max(0, width - 24) + 'px';
+    pinPanel.style.maxHeight = Math.max(0, Math.min(320, height - 24)) + 'px';
+    var rect = pinPanel.getBoundingClientRect();
+    pinPanel.style.left = Math.max(left + 12, Math.min(anchor.right - rect.width, left + width - rect.width - 12)) + 'px';
+    pinPanel.style.top = Math.max(top + 12, Math.min(anchor.top - rect.height - 8, top + height - rect.height - 12)) + 'px';
+  }
+
+  function refreshPins() {
+    if (!pinButton) return;
+    var sub = owner();
+    if (pinOwner !== sub) closePins(false);
+    pinOwner = sub;
+    var items = sub && host.getAgentPins ? host.getAgentPins(sub) : [];
+    pinBadge.hidden = !items.length;
+    pinBadge.textContent = items.length;
+    pinButton.disabled = !sub;
+    pinButton.setAttribute('aria-label', '钉选消息' + (items.length ? '：' + items.length + ' 条' : ''));
+    if (pinPanel.hidden) return;
+    var title = document.createElement('strong');
+    title.textContent = items.length ? '钉选消息' : '暂无钉选';
+    var scrollTop = pinPanel.scrollTop;
+    pinPanel.replaceChildren(title);
+    items.forEach(function (item) {
+      var row = document.createElement('div');
+      row.className = 'pin-manager-row';
+      var entry = document.createElement('div');
+      var label = document.createElement('strong');
+      label.textContent = '#' + item.floor + ' · ' + (item.role === 'user' ? '用户' : 'AI');
+      var preview = document.createElement('div');
+      preview.textContent = item.summary;
+      entry.append(label, preview);
+      var jump = button('jump', '跳转到 #' + item.floor, 'agent-feature-icon');
+      jump.onclick = function () { if (host.jumpToAgentPin(sub, item.id)) closePins(true); };
+      var remove = button('cross', '取消钉选 #' + item.floor, 'agent-feature-icon');
+      remove.onclick = function () { if (host.removeAgentPins(sub, item.id)) pinPanel.focus({preventScroll:true}); };
+      row.append(entry, jump, remove);
+      pinPanel.appendChild(row);
+    });
+    if (items.length) {
+      var clear = button('clear', '全部取消', 'agent-feature-icon pin-manager-clear');
+      var caption = document.createElement('span');
+      caption.textContent = '全部取消';
+      clear.appendChild(caption);
+      clear.onclick = function () { if (host.removeAgentPins(sub)) pinPanel.focus({preventScroll:true}); };
+      pinPanel.appendChild(clear);
+    }
+    pinPanel.scrollTop = scrollTop;
+    positionPins();
+  }
+
+  function mountPinManager() {
+    pinButton = button('pin', '钉选消息');
+    pinButton.id = 'pin-manager-btn';
+    pinButton.setAttribute('aria-expanded', 'false');
+    pinButton.setAttribute('aria-controls', 'pin-manager-panel');
+    pinBadge = document.createElement('span');
+    pinBadge.className = 'pin-manager-badge';
+    pinBadge.setAttribute('aria-hidden', 'true');
+    pinButton.appendChild(pinBadge);
+    pinPanel = document.createElement('div');
+    pinPanel.id = 'pin-manager-panel';
+    pinPanel.className = 'quick-params-panel pin-manager-panel';
+    pinPanel.setAttribute('role', 'dialog');
+    pinPanel.setAttribute('aria-label', '钉选消息');
+    pinPanel.tabIndex = -1;
+    pinPanel.hidden = true;
+    document.body.appendChild(pinPanel);
+    pinButton.onclick = function () {
+      if (!pinPanel.hidden) return closePins(false);
+      pinOwner = owner();
+      pinPanel.hidden = false;
+      pinButton.setAttribute('aria-expanded', 'true');
+      refreshPins();
+      pinPanel.focus({preventScroll:true});
+    };
+    document.addEventListener('pointerdown', function (event) {
+      if (!pinPanel.contains(event.target) && !pinButton.contains(event.target)) closePins(false);
+    });
+    document.addEventListener('keydown', function (event) {
+      if (event.key !== 'Escape' || pinPanel.hidden) return;
+      event.preventDefault();
+      event.stopPropagation();
+      closePins(true);
+    }, true);
+    window.addEventListener('resize', positionPins);
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', positionPins);
+      window.visualViewport.addEventListener('scroll', positionPins);
+    }
+    window.addEventListener('mychat-pins-changed', refreshPins);
+    refreshPins();
   }
   function button(name, label, className) {
     var node = document.createElement('button');
@@ -819,7 +1059,8 @@
       event.stopPropagation();
       openMenu();
     });
-    capsule.append(modeButton, more);
+    mountPinManager();
+    capsule.append(modeButton, pinButton, more);
     renderMode();
     track.appendChild(capsule);
     host.initToolbarSorting();
@@ -827,6 +1068,10 @@
   window.MyChatAgent = Object.freeze({
     executeTool: executeTool,
     execute: execute,
+    todoRules: TODO_RULES,
+    getTodoSystemBlock: getTodoSystemBlock,
+    mountTodoCard: mountTodoCard,
+    setTodoEnabled: function (sub, enabled) { return saveTodoField(sub, 'todoEnabled', enabled === true); },
     getToolsSchema: getToolsSchema,
     needsApproval: needsApproval,
     getPermissions: getPermissions,
@@ -841,6 +1086,7 @@
   });
   function onContextChanged() {
     checkActiveContext();
+    refreshPins();
     if (menu && menu.open && menuOwner !== owner()) {
       if (configuring) configuring.abort();
       menu.close();
