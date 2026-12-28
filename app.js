@@ -1308,7 +1308,7 @@
       }
       return true;
     },
-    // Agent 只读获取当前子对话身份；路径和鉴权配置由模块保存在内存中。
+    // Agent 只读获取当前子对话身份；选定工作区与会话令牌仅在模块内存中关联。
     getActiveSubChatForAgent: function () {
       var session = getCurrentSession();
       return session && Array.isArray(session.subChats) ? session.subChats.find(function (sub) {
@@ -1324,7 +1324,13 @@
         localStorage.setItem(STATE_STORAGE.agentConfig, JSON.stringify({
           askPrompt: config.askPrompt, codePrompt: config.codePrompt, maxSteps: config.maxSteps,
           maxConsecutiveErrors: config.maxConsecutiveErrors, maxReadLines: config.maxReadLines,
-          preventDuplicates: config.preventDuplicates
+          preventDuplicates: config.preventDuplicates,
+          // 只保存挂载元数据，不保存文件正文或会话授权。
+          mounts: Array.isArray(config.mounts) ? config.mounts.slice(0, 12).filter(function (item) {
+            return item && typeof item.path === 'string' && typeof item.name === 'string';
+          }).map(function (item) {
+            return { path: item.path, name: item.name, enabled: item.enabled === true };
+          }) : []
         }));
         return true;
       } catch (_) { return false; }
@@ -10944,7 +10950,7 @@
     };
     var modeSystemText = '';
     if (agentContext && window.MyChat.getActiveSubChatForAgent() === targetSubChat && agent.getMode() === agentMode) {
-      modeSystemText = await agent.buildModeSystemInjection();
+      modeSystemText = await agent.buildModeSystemInjection(agentContext);
       if (task.controller.signal.aborted) return;
       if (getSession(session.id) !== targetSession || getSubChatMessages(targetSession, targetSubChatId) !== targetMessages) return;
       if (window.MyChat.getActiveSubChatForAgent() !== targetSubChat || agent.getMode() !== agentMode) modeSystemText = '';

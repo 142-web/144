@@ -4,14 +4,33 @@
 
   var host = window.MyChat;
   var desktopOrigin = 'http://127.0.0.1:19527';
-  var endpoint = 'http://127.0.0.1:19528/tool/execute';
+  var bridgeOrigin = 'http://127.0.0.1:19528';
+  var maxMounts = 12;
+  var bridgeToken = (function () {
+    var hash = new URLSearchParams(window.location.hash.slice(1));
+    if (!hash.has('bridge_token')) return '';
+    var tokens = hash.getAll('bridge_token');
+    hash.delete('bridge_token');
+    try {
+      window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search + (hash.size ? '#' + hash : ''));
+    } catch (_) { return ''; }
+    return window.location.origin === desktopOrigin && tokens.length === 1 && /^[A-Za-z0-9_-]{32,128}$/.test(tokens[0]) ? tokens[0] : '';
+  }());
+  function bridgePost(route, body, signal) {
+    return window.fetch(bridgeOrigin + route, {
+      method: 'POST', mode: 'cors', credentials: 'omit', redirect: 'error', cache: 'no-store',
+      referrerPolicy: 'no-referrer', signal: signal,
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + bridgeToken },
+      body: JSON.stringify(body)
+    });
+  }
   var modes = ['Normal', 'Ask', 'Code'];
   var modeLabels = { Normal: '普通', Ask: '只读', Code: '代码' };
   var tools = Object.freeze({ list_files: 'dirPath', read_file: 'filePath', search_files: 'query', write_file: 'filePath', delete_file: 'filePath' });
   var messages = Object.freeze({
     MODE_DISABLED: '普通模式禁用工具', UNKNOWN_TOOL: '不支持此工具', READ_ONLY: '只读模式禁止修改',
     INVALID_ARGS: '工具参数无效', WORKSPACE_NOT_READY: '工作区路径未就绪', DESKTOP_ONLY: '仅桌面端可连接代理',
-    AUTH_REQUIRED: '缺少工作区凭据', DUPLICATE: '已提交相同操作', STEP_LIMIT: '已达子对话步数上限',
+    AUTH_REQUIRED: '请从托盘重启桌面端', DUPLICATE: '已提交相同操作', STEP_LIMIT: '已达子对话步数上限',
     BUSY: '工作区操作进行中', PENDING_CONFIRMATION: '待确认；代理仅只读',
     PROXY_REJECTED: '代理拒绝请求', PROXY_UNAVAILABLE: '无法连接只读代理', STALE_CONTEXT: '工具上下文已变更', OK: '操作成功'
   });
@@ -23,9 +42,18 @@
   function boundedInt(value, min, max, fallback) {
     return Number.isSafeInteger(value) ? Math.max(min, Math.min(max, value)) : fallback;
   }
+  function mountPath(value) {
+    return typeof value === 'string' && value.length <= 2048 && /^[a-z]:\\[^\\]/i.test(value) && !/[\x00-\x1f]/.test(value);
+  }
   function normalizeConfig(value) {
     var data = value && typeof value === 'object' ? value : {};
+    var mounts = [];
+    if (Array.isArray(data.mounts)) data.mounts.slice(0, maxMounts).forEach(function (item) {
+      if (!item || !mountPath(item.path) || mounts.some(function (saved) { return saved.path === item.path; })) return;
+      mounts.push({ path: item.path, name: item.path.split('\\').pop(), enabled: item.enabled === true });
+    });
     return {
+      mounts: mounts,
       askPrompt: typeof data.askPrompt === 'string' ? data.askPrompt : defaultConfig.askPrompt,
       codePrompt: typeof data.codePrompt === 'string' ? data.codePrompt : defaultConfig.codePrompt,
       maxSteps: boundedInt(data.maxSteps, 1, 50, defaultConfig.maxSteps),
@@ -35,9 +63,32 @@
     };
   }
   var runtime = normalizeConfig(host.loadAgentConfig());
-  function getRuntimeConfig() { return Object.assign({}, runtime); }
-  async function buildModeSystemInjection() {
-    return mode === 'Ask' ? runtime.askPrompt.trim() : mode === 'Code' ? runtime.codePrompt.trim() : '';
+  function getRuntimeConfig() { return normalizeConfig(runtime); }
+  async function buildModeSystemInjection(context) {
+    var requestMode = context ? context.mode : mode;
+    if (requestMode !== 'Ask' && requestMode !== 'Code') return '';
+    var config = context ? context.runtime : getRuntimeConfig();
+    var base = (requestMode === 'Ask' ? config.askPrompt : config.codePrompt).trim();
+    if (!bridgeToken || window.location.origin !== desktopOrigin) return base;
+    var signal = AbortSignal.timeout(8000);
+    if (context) signal = AbortSignal.any([context.signal, signal]);
+    var parts = base ? [base] : [];
+    var skipped = false;
+    for (var item of config.mounts) {
+      if (signal.aborted || (context && (owner() !== context.owner || mode !== requestMode))) break;
+      if (!item.enabled) continue;
+      try {
+        var response = await bridgePost('/file/read-mounted', { path: item.path }, signal);
+        if (!response.ok) { skipped = true; continue; }
+        var data = await response.json();
+        if (typeof data.content !== 'string') { skipped = true; continue; }
+        if (data.content.trim()) parts.push('【挂载规则：' + item.name + '】\n' + data.content);
+      } catch (_) { skipped = true; }
+    }
+    if (skipped && (!context || (!context.signal.aborted && owner() === context.owner && mode === requestMode))) {
+      host.showToast('部分规则未载入');
+    }
+    return parts.join('\n\n');
   }
   var readTools = Object.freeze(['list_files', 'read_file', 'search_files']);
   function getToolsSchema() {
@@ -66,7 +117,8 @@
     Ask: 'M21 21l-5-5M18 11a7 7 0 1 1-14 0 7 7 0 0 1 14 0z',
     Code: 'M13 2L4 14h7l-1 8 10-12h-7l1-8z',
     menu: 'M10 3h4l.6 2.5 2 .9 2.3-1.2 2.8 2.8-1.2 2.3.9 2 2.6.7v4l-2.6.6-.9 2 1.2 2.3-2.8 2.8-2.3-1.2-2 .9L14 27h-4l-.6-2.6-2-.9-2.3 1.2-2.8-2.8 1.2-2.3-.9-2L0 17v-4l2.6-.7.9-2-1.2-2.3 2.8-2.8 2.3 1.2 2-.9zM15 15a3 3 0 1 0-6 0 3 3 0 0 0 6 0z',
-    lock: 'M6 11h12v10H6zM8 11V7a4 4 0 0 1 8 0v4m-4 4v2',
+    add: 'M6 3h8l4 4v14H6zM14 3v5h4M9 14h6m-3-3v6',
+    trash: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7',
     config: 'M3 7h7l2 2h9v11H3zM12 12v5m-2.5-2.5h5',
     reset: 'M3 12a9 9 0 1 1 3 7M3 5v7h7',
     log: 'M5 3h14v18H5zM8 8h8M8 12h8M8 16h5',
@@ -137,7 +189,7 @@
     var config = sub && settings.get(sub);
     if (!config || !config.workspacePath) return result('WORKSPACE_NOT_READY', tool);
     if (window.location.origin !== desktopOrigin) return result('DESKTOP_ONLY', tool);
-    if (!config.auth) return result('AUTH_REQUIRED', tool);
+    if (!bridgeToken) return result('AUTH_REQUIRED', tool);
     var configForRun = context && context.runtime || runtime;
     var runKey = context || sub;
     var run = runs.get(runKey);
@@ -158,11 +210,9 @@
     if (context) context.signal.addEventListener('abort', cancel, { once: true });
     var timer = window.setTimeout(function () { controller.abort(); }, 8000);
     try {
-      var response = await window.fetch(endpoint, {
-        method: 'POST', mode: 'cors', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', signal: controller.signal,
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + config.auth, 'X-Workspace-Auth': config.auth },
-        body: JSON.stringify({ toolName: tool, args: operation.args, workspacePath: config.workspacePath })
-      });
+      var response = await bridgePost('/tool/execute', {
+        toolName: tool, args: operation.args, workspacePath: config.workspacePath
+      }, controller.signal);
       if (!response.ok) {
         checkActiveContext();
         return result(request.invalidated ? 'STALE_CONTEXT' : 'PROXY_REJECTED', tool, response.status, sub);
@@ -216,28 +266,87 @@
     var config = settings.get(menuOwner);
     menu.querySelector('#agent-workspace-path').value = config ? config.workspacePath : '';
   }
-  async function configure() {
+  async function selectPath(folder, trigger) {
     var sub = menuOwner;
-    if (configuring || !sub || sub !== owner()) return;
+    if (configuring || (folder && !sub) || sub !== owner()) return;
     if (window.location.origin !== desktopOrigin) return host.showToast(messages.DESKTOP_ONLY);
-    var workspacePath = menu.querySelector('#agent-workspace-path').value.trim();
-    if (workspacePath.length > 2048 || !/^(?:[a-z]:[\\/][^\\/]|\/[^/])/i.test(workspacePath) || /[\x00-\x1f]/.test(workspacePath)) {
-      return host.showToast('请输入绝对目录');
-    }
-    configuring = true;
+    if (!bridgeToken) return host.showToast(messages.AUTH_REQUIRED);
+    var before = settings.get(sub);
+    var controller = new AbortController();
+    var cancel = function () { controller.abort(); };
+    var timer = window.setTimeout(cancel, 125000);
+    menu.addEventListener('close', cancel, { once: true });
+    configuring = controller;
+    trigger.disabled = true;
     try {
-      var config = settings.get(sub);
-      var auth = config && config.workspacePath === workspacePath ? config.auth : null;
-      if (!auth) {
-        auth = await window.showAppPrompt('输入代理启动凭据', '', { title: '启动鉴权', inputType: 'password' });
-        if (auth === null || owner() !== sub || !menu.open) return;
-        if (!/^[A-Za-z0-9_-]{32,128}$/.test(auth)) return host.showToast('凭据格式无效');
+      var response = await bridgePost(folder ? '/dialog/select-folder' : '/dialog/select-file', {}, controller.signal);
+      if (!response.ok) {
+        if (!controller.signal.aborted && menu.open) host.showToast(response.status === 401 ? messages.AUTH_REQUIRED : '无法授权所选路径');
+        return;
       }
-      settings.set(sub, { workspacePath: workspacePath, auth: auth });
-      checkActiveContext();
-      record('配置');
-      host.showToast('配置已载入');
-    } finally { configuring = false; }
+      var data = await response.json();
+      if (controller.signal.aborted || !menu.open || menuOwner !== sub || owner() !== sub || data.canceled) return;
+      if (!mountPath(data.path)) return host.showToast('选择结果无效');
+      if (folder) {
+        if (settings.get(sub) !== before) return;
+        settings.set(sub, { workspacePath: data.path });
+        runs.delete(sub);
+        checkActiveContext();
+        syncWorkspace();
+        record('配置');
+      } else {
+        var next = getRuntimeConfig();
+        if (next.mounts.some(function (item) { return item.path === data.path; })) return host.showToast('文件已重新授权');
+        if (next.mounts.length >= maxMounts) return host.showToast('挂载数量已达上限');
+        next.mounts.push({ path: data.path, enabled: false });
+        saveMounts(next);
+      }
+    } catch (_) {
+      if (!controller.signal.aborted && menu.open) host.showToast(messages.PROXY_UNAVAILABLE);
+    } finally {
+      configuring = null;
+      menu.removeEventListener('close', cancel);
+      window.clearTimeout(timer);
+      trigger.disabled = false;
+    }
+  }
+  function saveMounts(next) {
+    next = normalizeConfig(next);
+    if (host.saveAgentConfig(next)) runtime = next;
+    else host.showToast('设置保存失败');
+    renderMounts();
+  }
+  function renderMounts() {
+    var list = menu.querySelector('#agent-mount-list');
+    list.replaceChildren();
+    runtime.mounts.forEach(function (item) {
+      var row = document.createElement('div');
+      row.className = 'agent-console-row';
+      var name = document.createElement('span');
+      name.className = 'agent-mount-name';
+      name.textContent = item.name;
+      name.title = item.path;
+      var toggle = document.createElement('label');
+      toggle.className = 'ui-switch ui-switch-sm';
+      toggle.title = '启用后随请求发送给模型';
+      toggle.innerHTML = '<input type="checkbox"><span class="ui-switch-track"></span>';
+      var input = toggle.firstElementChild;
+      input.checked = item.enabled;
+      input.setAttribute('aria-label', '启用 ' + item.name);
+      input.onchange = function () {
+        var next = getRuntimeConfig();
+        var mounted = next.mounts.find(function (entry) { return entry.path === item.path; });
+        if (mounted) { mounted.enabled = input.checked; saveMounts(next); }
+      };
+      var remove = button('trash', '移除 ' + item.name, 'agent-console-icon');
+      remove.onclick = function () {
+        var next = getRuntimeConfig();
+        next.mounts = next.mounts.filter(function (entry) { return entry.path !== item.path; });
+        saveMounts(next);
+      };
+      row.append(name, toggle, remove);
+      list.appendChild(row);
+    });
   }
   function saveField(input, key) {
     var next = getRuntimeConfig();
@@ -270,7 +379,7 @@
         mode: 'cors', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: controller.signal
       });
       if (!response.ok || (await response.json()).status !== 'ok') throw new Error();
-      if (!controller.signal.aborted && menu.open) status.textContent = '本地代理在线';
+      if (!controller.signal.aborted && menu.open) status.textContent = bridgeToken ? '本地代理在线' : messages.AUTH_REQUIRED;
     } catch (_) {
       if (menu.open && status.textContent === '正在检查代理') status.textContent = '本地代理离线';
     } finally {
@@ -291,11 +400,12 @@
           return '<button type="button" role="tab" id="agent-tab-' + i + '" aria-controls="agent-panel-' + i + '">' + label + '</button>';
         }).join('') + '</div>' +
         '<section id="agent-panel-0" role="tabpanel" aria-labelledby="agent-tab-0"><label for="agent-workspace-path">工作区路径</label>' +
-        '<div class="agent-console-row" id="agent-workspace-actions"><input id="agent-workspace-path" type="text" maxlength="2048" autocomplete="off" spellcheck="false"></div>' +
+        '<div class="agent-console-row" id="agent-workspace-actions"><input id="agent-workspace-path" type="text" readonly placeholder="未选择"></div>' +
         '<div>运行日志</div><pre id="agent-options-logs"></pre></section>' +
         '<section id="agent-panel-1" role="tabpanel" aria-labelledby="agent-tab-1" hidden>' +
         '<label>Ask 模式提示词<textarea rows="4" data-agent-field="askPrompt"></textarea></label>' +
-        '<label>Code 模式提示词<textarea rows="4" data-agent-field="codePrompt"></textarea></label></section>' +
+        '<label>Code 模式提示词<textarea rows="4" data-agent-field="codePrompt"></textarea></label>' +
+        '<div class="agent-console-row" id="agent-mount-actions"><span>挂载规则</span></div><div id="agent-mount-list"></div></section>' +
         '<section id="agent-panel-2" role="tabpanel" aria-labelledby="agent-tab-2" hidden>' +
         '<label class="agent-console-row">单轮工具步数<input type="number" min="1" max="50" step="1" data-agent-field="maxSteps"></label>' +
         '<label class="agent-console-row">连续报错阈值<input type="number" min="1" max="10" step="1" data-agent-field="maxConsecutiveErrors"></label>' +
@@ -304,13 +414,18 @@
       var close = button('close', '关闭', 'agent-console-icon');
       close.onclick = function () { menu.close(); };
       menu.querySelector('header').appendChild(close);
-      var apply = button('lock', '应用授权路径', 'agent-console-icon');
-      apply.onclick = configure;
+      var apply = button('config', '选择文件夹', 'agent-console-icon');
+      apply.onclick = function () { void selectPath(true, apply); };
+      var add = button('add', '添加文件', 'agent-console-icon');
+      add.onclick = function () { void selectPath(false, add); };
+      menu.querySelector('#agent-mount-actions').appendChild(add);
       var reset = button('reset', '重置路径', 'agent-console-icon');
       reset.onclick = async function () {
         var sub = menuOwner;
         if (!sub || !await window.showAppConfirm('清除当前工作区？', { title: '重置路径' }) || !menu.open || menuOwner !== sub || owner() !== sub) return;
         settings.delete(sub);
+        runs.delete(sub);
+        if (configuring) configuring.abort();
         checkActiveContext();
         syncWorkspace();
         record('重置');
@@ -333,6 +448,7 @@
     if (menu.open) return;
     menuOwner = owner();
     syncWorkspace();
+    renderMounts();
     renderLogs();
     menu.querySelectorAll('[data-agent-field]').forEach(function (input) {
       if (input.type === 'checkbox') input.checked = runtime[input.dataset.agentField];
@@ -382,7 +498,10 @@
     getMode: function () { return mode; }, getLogs: function () { return logs.slice(); } });
   function onContextChanged() {
     checkActiveContext();
-    if (menu && menu.open && menuOwner !== owner()) menu.close();
+    if (menu && menu.open && menuOwner !== owner()) {
+      if (configuring) configuring.abort();
+      menu.close();
+    }
   }
   window.addEventListener('mychat-context-changed', onContextChanged);
   window.addEventListener('mychat-session-selected', onContextChanged);

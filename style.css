@@ -6948,6 +6948,9 @@ body.dark-mode .agent-mode-capsule[data-mode="Code"] .agent-mode-switch { color:
 .agent-console .agent-tabs button[aria-selected="true"] { border-color: var(--accent); }
 .agent-console .agent-console-icon { display: inline-grid; place-items: center; flex: none; width: 28px; height: 30px; border-radius: 6px; }
 .agent-console .agent-console-icon:hover { background: #8882; }
+.agent-console .agent-console-icon:disabled { opacity: .5; cursor: wait; }
+.agent-console .agent-mount-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-console #agent-mount-list:empty { display: none; }
 .auto-retry-group button, .auto-retry-dialog button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 30px; border: 0; background: transparent; color: inherit; padding: 6px 9px; cursor: pointer; }
 .auto-retry-group button + button { border-left: 1px solid var(--border); }
 .auto-retry-group button:hover, .auto-retry-dialog button:hover { background: #8882; }
