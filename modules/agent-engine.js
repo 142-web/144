@@ -14,8 +14,89 @@
     try {
       window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search + (hash.size ? '#' + hash : ''));
     } catch (_) { return ''; }
-    return window.location.origin === desktopOrigin && tokens.length === 1 && /^[A-Za-z0-9_-]{32,128}$/.test(tokens[0]) ? tokens[0] : '';
+    var origin = window.location.origin;
+    return (origin === desktopOrigin || origin === 'http://localhost:19527') && tokens.length === 1 &&
+      /^[A-Za-z0-9_-]{32,128}$/.test(tokens[0]) ? tokens[0] : '';
   }());
+  var mcpConfig = null;
+  var mcpServers = [];
+  var mcpSchemas = [];
+  var mcpAliases = new Map();
+  var mcpIdentities = new Map();
+  var mcpIndexes = new Map();
+  var mcpAvailable = new Set();
+  var mcpStatusRevision = 0;
+  var mcpBusy = false;
+  var mcpDirty = false;
+  var mcpOpened = false;
+  function mcpObject(value) { return !!value && typeof value === 'object' && !Array.isArray(value); }
+  function resolveMcpTool(name) { return mcpAliases.get(name); }
+  async function mcpRequest(route, method, body, timeout, signal) {
+    if (!bridgeToken) throw new Error(messages.AUTH_REQUIRED);
+    var deadline = AbortSignal.timeout(timeout);
+    var headers = { Authorization: 'Bearer ' + bridgeToken };
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    try {
+      var response = await window.fetch(bridgeOrigin + '/mcp/' + route, {
+        method: method, headers: headers, body: body === undefined ? undefined : JSON.stringify(body),
+        mode: 'cors', credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer',
+        signal: signal ? AbortSignal.any([signal, deadline]) : deadline
+      });
+      var data = await response.json();
+      if (!response.ok || !data || data.ok !== true) throw new Error(data?.error || 'MCP 请求失败');
+      return data;
+    } catch (error) {
+      if (deadline.aborted) throw new Error('MCP 请求超时');
+      if (signal?.aborted) throw new Error('MCP 请求已取消');
+      if (error instanceof TypeError || error instanceof SyntaxError) throw new Error('无法连接 MCP 代理');
+      throw error;
+    }
+  }
+  async function updateMcpStatus(route, method, body) {
+    var revision = ++mcpStatusRevision;
+    var data = await mcpRequest(route, method, body, method === 'GET' ? 8000 : 45000);
+    if (revision !== mcpStatusRevision) return;
+    mcpServers = Array.isArray(data.servers) ? data.servers : [];
+    mcpAvailable.clear();
+    mcpSchemas = [];
+    mcpServers.forEach(function (server) {
+      if (server.status !== 'ready' || !Array.isArray(server.tools)) return;
+      if (!mcpIndexes.has(server.name)) mcpIndexes.set(server.name, mcpIndexes.size);
+      var prefix = 'mcp__' + mcpIndexes.get(server.name) + '_';
+      server.tools.forEach(function (tool) {
+        if (typeof tool.name !== 'string' || !tool.name) return;
+        var identity = JSON.stringify([server.name, tool.name]);
+        var alias = mcpIdentities.get(identity);
+        if (!alias) {
+          var safe = tool.name.replace(/[^a-zA-Z0-9_]/g, '_');
+          var suffix = '';
+          for (var i = 1; ; i++) {
+            alias = prefix + safe.slice(0, 64 - prefix.length - suffix.length) + suffix;
+            if (!mcpAliases.has(alias)) break;
+            suffix = '_' + i;
+          }
+          mcpIdentities.set(identity, alias);
+          mcpAliases.set(alias, Object.freeze({ serverName: server.name, toolName: tool.name }));
+        }
+        if (mcpAvailable.has(alias)) return;
+        mcpAvailable.add(alias);
+        mcpSchemas.push({ type: 'function', function: { name: alias, description: tool.description || '',
+          parameters: mcpObject(tool.inputSchema) ? Object.assign({}, tool.inputSchema, { type: 'object' }) : { type: 'object', properties: {} } } });
+      });
+    });
+  }
+  async function fetchMcpConfig() {
+    var data = await mcpRequest('config', 'GET', undefined, 8000);
+    if (!mcpObject(data.mcpServers)) throw new Error('MCP 配置无效');
+    return data.mcpServers;
+  }
+  function fetchMcpStatus() { return updateMcpStatus('status', 'GET'); }
+  function syncMcpServers(servers) { return updateMcpStatus('sync', 'POST', { mcpServers: servers }); }
+  function reconnectMcpServer(name) { return updateMcpStatus('reconnect', 'POST', { serverName: name }); }
+  function callMcpTool(serverName, toolName, args, timeoutMs, signal) {
+    return mcpRequest('call', 'POST', { serverName: serverName, toolName: toolName, arguments: args, timeoutMs: timeoutMs },
+      (timeoutMs || 30000) + 2000, signal);
+  }
   function bridgePost(route, body, signal) {
     return window.fetch(bridgeOrigin + route, {
       method: 'POST', mode: 'cors', credentials: 'omit', redirect: 'error', cache: 'no-store',
@@ -55,14 +136,16 @@
     autoApproveRead: false,
     autoApproveWrite: false,
     autoApproveCommand: false,
-    autoApproveSubtask: false
+    autoApproveSubtask: false,
+    autoApproveMcp: false
   });
   var permissionDefs = Object.freeze([
     { key: 'subtaskEnabled', label: '启用后台子任务' },
     { key: 'autoApproveRead', label: '自动允许读取文件' },
     { key: 'autoApproveWrite', label: '自动允许写入/修改文件' },
     { key: 'autoApproveCommand', label: '自动允许执行命令' },
-    { key: 'autoApproveSubtask', label: '自动允许派发子任务' }
+    { key: 'autoApproveSubtask', label: '自动允许派发子任务' },
+    { key: 'autoApproveMcp', label: '自动允许 MCP 工具' }
   ]);
   var messages = Object.freeze({
     MODE_DISABLED: '普通模式禁用工具', UNKNOWN_TOOL: '不支持此工具', READ_ONLY: '只读模式禁止修改',
@@ -90,7 +173,8 @@
       autoApproveRead: src.autoApproveRead === true,
       autoApproveWrite: src.autoApproveWrite === true,
       autoApproveCommand: src.autoApproveCommand === true,
-      autoApproveSubtask: src.autoApproveSubtask === true
+      autoApproveSubtask: src.autoApproveSubtask === true,
+      autoApproveMcp: src.autoApproveMcp === true
     };
   }
   function normalizeConfig(value) {
@@ -232,7 +316,7 @@
           context: { type: 'string', description: '传给子任务的必要背景信息摘要。' }
         }, ['goal']));
     }
-    return schemas;
+    return schemas.concat(mcpSchemas.map(function (schema) { return structuredClone(schema); }));
   }
   function needsApproval(toolName, permissions) {
     if (toolName === TODO_TOOL) return false;
@@ -241,10 +325,14 @@
     if (writeTools.includes(toolName)) return !perms.autoApproveWrite;
     if (commandTools.includes(toolName)) return !perms.autoApproveCommand;
     if (toolName === 'delegate_subtask') return !perms.autoApproveSubtask;
+    if (resolveMcpTool(toolName)) return !perms.autoApproveMcp;
     return true;
   }
   function getActionMeta(toolName, args) {
     var data = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+    var mcp = resolveMcpTool(toolName);
+    if (mcp) return { tool: 'mcp_tool', label: 'MCP 工具', summary: mcp.serverName + ' / ' + mcp.toolName,
+      detail: JSON.stringify(data, null, 2) };
     var label = toolLabels[toolName] || String(toolName || '未知操作');
     var summary = '';
     var detail = '';
@@ -458,7 +546,20 @@
     return {ok:true, data:{ok:true, action:args.action, count:items.length}};
   }
 
-  async function executeTool(tool, args, context) {
+  async function executeTool(tool, args, context, approvedMcp) {
+    var mcp = resolveMcpTool(tool);
+    if (mcp) {
+      if (!context || !contextStillValid(context)) return result('STALE_CONTEXT', 'mcp_tool');
+      if (!effectiveModeFor(context)) return result('MODE_DISABLED', 'mcp_tool');
+      if (!getPermissions(context.owner).autoApproveMcp && approvedMcp !== mcp) return result('REJECTED', 'mcp_tool');
+      if (!mcpAvailable.has(tool)) return { ok: false, message: 'MCP 工具未连接' };
+      if (!mcpObject(args)) return result('INVALID_ARGS', 'mcp_tool');
+      try {
+        var response = await callMcpTool(mcp.serverName, mcp.toolName, args, undefined, context.signal);
+        if (response.isError) return { ok: false, message: response.text || 'MCP 工具执行失败' };
+        return { ok: true, data: response.text || JSON.stringify(response.result) || '' };
+      } catch (error) { return { ok: false, message: error.message || 'MCP 调用失败' }; }
+    }
     // 本地白板不读取工作区，也不会落入代理路由。
     if (tool === TODO_TOOL) return updateTodoList(args, context);
     if (context && !contextStillValid(context)) {
@@ -529,8 +630,9 @@
     }
   }
 
-  function execute(tool, args, context) {
-    return tool === TODO_TOOL || allTools.includes(tool) ? executeTool(tool, args, context) : result('UNKNOWN_TOOL', '');
+  function execute(tool, args, context, approvedMcp) {
+    return tool === TODO_TOOL || allTools.includes(tool) || resolveMcpTool(tool)
+      ? executeTool(tool, args, context, approvedMcp) : result('UNKNOWN_TOOL', '');
   }
 
   var todoSerial = 0;
@@ -906,6 +1008,114 @@
     if (input.type === 'checkbox') input.checked = runtime[key];
     else input.value = runtime[key];
   }
+  function mcpText(tag, text, className) {
+    var node = document.createElement(tag);
+    node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  }
+  function mcpEditor() { return menu.querySelector('#agent-mcp-json'); }
+  function fillMcpEditor() {
+    mcpEditor().value = JSON.stringify({ mcpServers: mcpConfig || {} }, null, 2);
+    mcpDirty = false;
+  }
+  function mcpDetails(label, child) {
+    var details = document.createElement('details');
+    details.append(mcpText('summary', label), child);
+    return details;
+  }
+  function renderMcpPanel() {
+    var panel = menu.querySelector('#agent-panel-3');
+    var list = panel.querySelector('#agent-mcp-list');
+    var shown = new Map(mcpServers.map(function (server) { return [server.name, server]; }));
+    panel.querySelector('#agent-mcp-save').disabled = mcpBusy || !bridgeToken;
+    mcpEditor().readOnly = mcpBusy || !bridgeToken;
+    list.replaceChildren();
+    if (!bridgeToken) { list.textContent = messages.AUTH_REQUIRED; return; }
+    Object.keys(mcpConfig || {}).forEach(function (name) {
+      if (!shown.has(name)) shown.set(name, {});
+    });
+    if (!shown.size) list.textContent = '暂无服务器';
+    shown.forEach(function (server, name) {
+      var config = mcpConfig && Object.hasOwn(mcpConfig, name) ? mcpConfig[name] : null;
+      var disabled = config?.enabled === false;
+      var transport = (server.transport || (config?.url ? 'http' : config?.command ? 'stdio' : ''));
+      var state = disabled ? '已禁用' : { ready: '已连接', connecting: '连接中', error: '报错' }[server.status] || '未连接';
+      var card = mcpText('article', '', 'agent-mcp-card');
+      var row = mcpText('div', '', 'agent-console-row agent-mcp-row');
+      var toggle = mcpText('label', '', 'ui-switch ui-switch-sm');
+      var input = document.createElement('input');
+      input.type = 'checkbox';
+      input.checked = !disabled;
+      input.disabled = mcpBusy || !config;
+      input.setAttribute('aria-label', '启用 ' + name);
+      input.onchange = function () {
+        var next = Object.assign(Object.create(null), mcpConfig);
+        next[name] = Object.assign({}, config, { enabled: input.checked });
+        void mutateMcpPanel(function () { return syncMcpServers(next); }, next, false);
+      };
+      toggle.append(input, mcpText('span', '', 'ui-switch-track'));
+      var reconnect = button('reset', '重连 ' + name, 'agent-console-icon');
+      reconnect.disabled = mcpBusy || disabled || !config;
+      reconnect.onclick = function () { void mutateMcpPanel(function () { return reconnectMcpServer(name); }); };
+      row.append(mcpText('strong', name), mcpText('span', transport === 'http' ? 'HTTP' : transport || '—', 'agent-tool-trace-target'),
+        mcpText('span', state), toggle, reconnect);
+      card.append(row);
+      var entries = Array.isArray(server.tools) ? server.tools : [];
+      var toolList = document.createElement('ul');
+      entries.forEach(function (tool) {
+        toolList.append(mcpText('li', tool.name + (tool.description ? ' · ' + tool.description.slice(0, 240) : '')));
+      });
+      var toolLabel = (server.toolCount || 0) + ' 项工具';
+      card.append(entries.length ? mcpDetails(toolLabel, toolList) : mcpText('span', toolLabel));
+      if (state === '报错') {
+        if (server.lastError) card.append(mcpText('p', server.lastError));
+        if (server.stderrTail) card.append(mcpDetails('排错日志', mcpText('pre', server.stderrTail)));
+      }
+      list.append(card);
+    });
+  }
+  async function mutateMcpPanel(action, next, overwriteDraft) {
+    if (mcpBusy) return;
+    mcpBusy = true;
+    renderMcpPanel();
+    try {
+      await action();
+      if (next) mcpConfig = next;
+      if (next && (overwriteDraft || !mcpDirty)) fillMcpEditor();
+      host.showToast(next ? '配置已同步' : '重连完成');
+    } catch (error) { host.showToast(error.message || 'MCP 操作失败'); }
+    finally { mcpBusy = false; renderMcpPanel(); }
+  }
+  function saveMcpPanel() {
+    var parsed;
+    try { parsed = JSON.parse(mcpEditor().value); }
+    catch (_) { host.showToast('JSON 语法错误'); return; }
+    // 兼容同名服务器：只有外层对象不是单个服务器配置时才解包。
+    if (mcpObject(parsed) && Object.keys(parsed).length === 1 && mcpObject(parsed.mcpServers) &&
+        Object.values(parsed.mcpServers).every(mcpObject)) parsed = parsed.mcpServers;
+    if (!mcpObject(parsed) || !Object.values(parsed).every(mcpObject)) { host.showToast('MCP 配置格式错误'); return; }
+    if (new TextEncoder().encode(JSON.stringify({ mcpServers: parsed })).length > 8192) {
+      host.showToast('MCP 配置超过 8 KiB'); return;
+    }
+    void mutateMcpPanel(function () { return syncMcpServers(parsed); }, parsed, true);
+  }
+  async function openMcpPanel() {
+    renderMcpPanel();
+    if (!bridgeToken || mcpBusy || mcpOpened) return;
+    mcpOpened = true;
+    mcpBusy = true;
+    renderMcpPanel();
+    try {
+      var values = await Promise.allSettled([fetchMcpConfig(), fetchMcpStatus()]);
+      if (values[0].status === 'fulfilled') {
+        mcpConfig = values[0].value;
+        if (!mcpDirty) fillMcpEditor();
+      }
+      if (values.some(function (value) { return value.status === 'rejected'; }) && menu.open &&
+          !menu.querySelector('#agent-panel-3').hidden) host.showToast('MCP 加载失败');
+    } finally { mcpBusy = false; mcpOpened = false; renderMcpPanel(); }
+  }
   function selectTab(index, focus) {
     var tabs = menu.querySelectorAll('[role="tab"]');
     tabs.forEach(function (tab, i) {
@@ -914,6 +1124,7 @@
       document.getElementById(tab.getAttribute('aria-controls')).hidden = index !== i;
     });
     if (focus) tabs[index].focus();
+    if (index === 3) void openMcpPanel();
   }
   async function updateProxyStatus() {
     var status = menu.querySelector('#agent-options-status');
@@ -945,7 +1156,7 @@
         '<header><h2 class="modal-title" id="agent-options-title">Agent 控制台</h2></header>' +
         '<div id="agent-options-status" role="status"></div>' +
         '<div class="agent-tabs" role="tablist" aria-label="控制台分类">' +
-        ['工作区与日志', '提示词与技能', '运行规则'].map(function (label, i) {
+        ['工作区与日志', '提示词与技能', '运行规则', 'MCP 服务器'].map(function (label, i) {
           return '<button type="button" role="tab" id="agent-tab-' + i + '" aria-controls="agent-panel-' + i + '">' + label + '</button>';
         }).join('') + '</div>' +
         '<section id="agent-panel-0" role="tabpanel" aria-labelledby="agent-tab-0"><label for="agent-workspace-path">工作区路径</label>' +
@@ -966,7 +1177,15 @@
         '<label class="agent-console-row">连续报错阈值<input type="number" min="1" max="10" step="1" data-agent-field="maxConsecutiveErrors"></label>' +
         '<label class="agent-console-row">读取行数（0 不限）<input type="number" min="0" step="1" data-agent-field="maxReadLines"></label>' +
         '<div class="agent-console-row">禁止重复调用<label class="ui-switch ui-switch-sm"><input type="checkbox" aria-label="禁止重复调用" data-agent-field="preventDuplicates"><span class="ui-switch-track"></span></label></div>' +
-        '<label class="agent-subtask-model-field" for="agent-subtask-model">子任务专用渠道与模型<select id="agent-subtask-model" aria-label="子任务专用渠道与模型"></select></label></section></div>';
+        '<label class="agent-subtask-model-field" for="agent-subtask-model">子任务专用渠道与模型<select id="agent-subtask-model" aria-label="子任务专用渠道与模型"></select></label></section>' +
+        '<section id="agent-panel-3" role="tabpanel" aria-labelledby="agent-tab-3" hidden>' +
+        '<div class="agent-perm-hint" title=".mychat_profile/mcp-servers.json">配置与密钥仅存本机，不同步</div>' +
+        '<label>MCP JSON<textarea id="agent-mcp-json" rows="7" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea></label>' +
+        '<div class="agent-console-row"><button type="button" id="agent-mcp-save">保存并同步</button></div>' +
+        '<div id="agent-mcp-list" aria-live="polite"></div></section></div>';
+      menu.querySelector('#agent-mcp-save').onclick = saveMcpPanel;
+      mcpEditor().oninput = function () { mcpDirty = true; };
+      fillMcpEditor();
       var close = button('close', '关闭', 'agent-console-icon');
       close.onclick = function () { menu.close(); };
       menu.querySelector('header').appendChild(close);
@@ -994,8 +1213,13 @@
       menu.querySelectorAll('input[data-perm-key]').forEach(function (input) {
         input.onchange = function () {
           if (!menuOwner || menuOwner !== owner()) { syncSubChatPermissions(); return; }
+          var previous = menuOwner.agentPermissions;
           setPermission(menuOwner, input.dataset.permKey, input.checked);
-          if (!persistSubChat(menuOwner)) host.showToast('设置保存失败');
+          if (!persistSubChat(menuOwner)) {
+            if (previous === undefined) delete menuOwner.agentPermissions;
+            else menuOwner.agentPermissions = previous;
+            host.showToast('设置保存失败');
+          }
           syncSubChatPermissions();
         };
       });
@@ -1006,7 +1230,7 @@
       menu.querySelectorAll('[role="tab"]').forEach(function (tab, i) {
         tab.onclick = function () { selectTab(i, false); };
         tab.onkeydown = function (event) {
-          var next = { ArrowLeft: (i + 2) % 3, ArrowRight: (i + 1) % 3, Home: 0, End: 2 }[event.key];
+          var next = { ArrowLeft: (i + 3) % 4, ArrowRight: (i + 1) % 4, Home: 0, End: 3 }[event.key];
           if (next !== undefined) { event.preventDefault(); selectTab(next, true); }
         };
       });
@@ -1077,6 +1301,7 @@
     needsApproval: needsApproval,
     getPermissions: getPermissions,
     getActionMeta: getActionMeta,
+    resolveMcpTool: resolveMcpTool,
     getArchivedSubtaskIds: getArchivedSubtaskIds,
     archiveSubtask: archiveSubtask,
     get maxSteps() { return runtime.maxSteps; },
@@ -1095,6 +1320,17 @@
   }
   window.addEventListener('mychat-context-changed', onContextChanged);
   window.addEventListener('mychat-session-selected', onContextChanged);
+  if (bridgeToken) void (async function () {
+    try {
+      await fetchMcpStatus();
+      // 代理会先监听再握手；晚到的工具也纳入首次启动发现。
+      for (var i = 0; i < 6 && mcpServers.some(function (server) { return server.status === 'connecting'; }); i++) {
+        await new Promise(function (resolve) { window.setTimeout(resolve, 2000); });
+        if (mcpBusy) break;
+        await fetchMcpStatus();
+      }
+    } catch (_) { /* 启动发现失败不打扰用户。 */ }
+  }());
   // 自动重试先挂载输入上方轨道；若脚本被延后加载则再尝试一次。
   mount();
   if (!capsule) window.addEventListener('DOMContentLoaded', mount, { once: true });

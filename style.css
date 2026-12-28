@@ -7006,6 +7006,15 @@ body.dark-mode .agent-mode-capsule[data-mode="Code"] .agent-mode-switch { color:
 .agent-console .agent-console-icon:disabled { opacity: .5; cursor: wait; }
 .agent-console .agent-mount-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-console #agent-mount-list:empty { display: none; }
+.agent-console #agent-mcp-json { font-family: monospace; }
+.agent-console #agent-mcp-save { padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; }
+.agent-console #agent-mcp-list { display: grid; gap: 8px; }
+.agent-console .agent-mcp-card { min-width: 0; padding: 8px; border: 1px solid var(--border); border-radius: 6px; overflow-wrap: anywhere; }
+.agent-console .agent-mcp-row { flex-wrap: wrap; justify-content: flex-start; }
+.agent-console .agent-mcp-row strong { flex: 1 1 80px; min-width: 0; }
+.agent-console .agent-mcp-card pre { max-height: 130px; overflow: auto; white-space: pre-wrap; }
+.agent-console .agent-mcp-card ul { padding-inline-start: 20px; margin-block: 4px; }
+.agent-console .agent-tabs { flex-wrap: wrap; }
 .auto-retry-group button, .auto-retry-dialog button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 30px; border: 0; background: transparent; color: inherit; padding: 6px 9px; cursor: pointer; }
 .auto-retry-group button + button { border-left: 1px solid var(--border); }
 .auto-retry-group button:hover, .auto-retry-dialog button:hover { background: #8882; }

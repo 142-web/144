@@ -6059,14 +6059,19 @@
       case 'replace_in_file': return ['替换', 'M2 5h11l-3-3m4 9H3l3 3'];
       case 'run_command': return ['执行命令', 'm3 4 4 4-4 4m5 0h5'];
       case 'delegate_subtask': return ['派发子任务', 'M4 2v11m0-5h8m-3-3 3 3-3 3'];
+      case 'mcp_tool': return ['调用 MCP', 'M6 2v4m4-4v4M4 6h8v2a4 4 0 0 1-8 0zm4 6v3'];
       default: return ['工具调用', 'm8 2 6 6-6 6-6-6z'];
     }
   }
 
-  function summarizeToolCall(call) {
+  function summarizeToolCall(call, mcp) {
     if (!call || typeof call !== 'object') return null;
     var name = call.function?.name || call.name;
     if (typeof name !== 'string' || !name) return null;
+    if (mcp) return { name: 'mcp_tool', target: [mcp.serverName, mcp.toolName].map(function (part) {
+      return part.replace(/\s+/g, ' ').trim().slice(0, 128);
+    }).join(' / ') };
+    if (name === 'mcp_tool') return { name: name, target: typeof call.target === 'string' ? call.target.slice(0, 259) : '' };
     if (getToolTraceVisual(name)[0] === '工具调用') return { name: 'unknown', target: '' };
     var args = call.function?.arguments;
     if (typeof args === 'string') { try { args = JSON.parse(args); } catch (_) { args = null; } }
@@ -6089,7 +6094,7 @@
   function normalizeMessageToolCalls(msg) {
     var calls = Array.isArray(msg.toolCalls) ? msg.toolCalls : msg.tool_calls;
     delete msg.tool_calls;
-    var traces = Array.isArray(calls) ? calls.map(summarizeToolCall).filter(Boolean) : [];
+    var traces = Array.isArray(calls) ? calls.map(function (call) { return summarizeToolCall(call); }).filter(Boolean) : [];
     if (traces.length) msg.toolCalls = traces;
     else delete msg.toolCalls;
   }
@@ -11666,6 +11671,8 @@
         for (var i = 0; i < toolCalls.length; i++) {
           var tc = toolCalls[i];
           var fnName = tc.function.name;
+          var mcpTool = agent.resolveMcpTool?.(fnName);
+          var approvedMcp = null;
           if (!offeredNames.has(fnName) || fnName === 'delegate_subtask') {
             throw new Error('子任务返回了未授权的工具调用');
           }
@@ -11705,13 +11712,14 @@
                     updateAgentApprovalCard(toolCard, 'rejected', '已拒绝');
                   }
                 } else {
+                  approvedMcp = mcpTool;
                   setProgress('子任务执行中（第 ' + steps + ' 步）...');
                 }
               }
               if (!rejectedByUser) {
                 if (isAborted()) return finishWith('aborted', '已取消', { ok: false, error: '请求已中止' });
                 if (!contextValid()) return finishWith('aborted', '已取消', { ok: false, error: '子任务上下文已变更' });
-                var toolResult = await agent.execute(fnName, parsedArgs, subtaskContext);
+                var toolResult = await agent.execute(fnName, parsedArgs, subtaskContext, approvedMcp);
                 if (!toolResult || !toolResult.ok) {
                   if (toolCard) updateAgentApprovalCard(toolCard, 'error', '失败');
                   throw new Error(toolResult && toolResult.message || '工具执行失败');
@@ -11729,13 +11737,14 @@
                 updateAgentApprovalCard(toolCard, 'error', '失败');
               }
               consecutiveErrors++;
-              resultString = '工具错误：' + (toolError && toolError.message || '工具执行失败');
+              var errorText = toolError && toolError.message || '工具执行失败';
+              resultString = mcpTool ? JSON.stringify({ ok: false, error: errorText }) : '工具错误：' + errorText;
             }
             setProgress('子任务执行中（第 ' + steps + ' 步）...');
           }
           if (isAborted()) return finishWith('aborted', '已取消', { ok: false, error: '请求已中止' });
           if (!contextValid()) return finishWith('aborted', '已取消', { ok: false, error: '子任务上下文已变更' });
-          subtaskTraces.push(summarizeToolCall(tc));
+          subtaskTraces.push(summarizeToolCall(tc, mcpTool));
           localMessages.push({ role: 'tool', tool_call_id: tc.id, name: fnName, content: resultString });
           if (consecutiveErrors >= maxErrors) {
             return finishWith('error', '子任务失败', { ok: false, error: '子任务工具连续报错，已暂停' });
@@ -12465,6 +12474,8 @@
           for (var tc of roundToolCalls) {
             if (task.controller.signal.aborted) throw new Error('请求已中止');
             var fnName = tc.function.name;
+            var mcpTool = agent.resolveMcpTool?.(fnName);
+            var approvedMcp = null;
             var resultString = '已达步数上限，未执行';
             var approvalCard = null;
             if (agentStepCount < agentStepLimit) {
@@ -12506,6 +12517,8 @@
                     userRejected = true;
                     task.approvalCard = null;
                     resultString = JSON.stringify({ ok: false, rejected: true, error: '用户拒绝了本次操作' });
+                  } else {
+                    approvedMcp = mcpTool;
                   }
                 }
                 if (!userRejected) {
@@ -12535,7 +12548,7 @@
                       consecutiveToolErrors++;
                     }
                   } else {
-                    var toolResult = await agent.execute(fnName, parsedArgs, agentContext);
+                    var toolResult = await agent.execute(fnName, parsedArgs, agentContext, approvedMcp);
                     if (!toolResult || !toolResult.ok) {
                       if (approvalCard) updateAgentApprovalCard(approvalCard, 'error', '失败');
                       task.approvalCard = null;
@@ -12557,13 +12570,14 @@
                 }
                 task.approvalCard = null;
                 consecutiveToolErrors++;
-                resultString = '工具错误：' + (toolError && toolError.message || '工具执行失败');
+                var errorText = toolError && toolError.message || '工具执行失败';
+                resultString = mcpTool ? JSON.stringify({ ok: false, error: errorText }) : '工具错误：' + errorText;
               }
               if (task.controller.signal.aborted) throw new Error('请求已中止');
               if (!canUseAgent()) throw new Error('工具上下文已变更');
               var preview = function (text, limit) { return text.length > limit ? text.slice(0, limit) + '…' : text; };
               toolTraceRecords.push({name:preview(fnName, 64), args:preview(tc.function.arguments, 640), result:preview(resultString, 1600)});
-              compactToolCalls.push(summarizeToolCall(tc));
+              compactToolCalls.push(summarizeToolCall(tc, mcpTool));
               responseMsg.toolCalls = compactToolCalls;
               if (task.isViewingTarget()) {
                 assistantMsg.toolCalls = compactToolCalls;
