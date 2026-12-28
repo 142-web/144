@@ -117,8 +117,33 @@
   }
   var runtime = normalizeConfig(host.loadAgentConfig());
   function getRuntimeConfig() { return normalizeConfig(runtime); }
+  function normalizeModeName(value) {
+    var key = String(value || '').toLowerCase();
+    return key === 'ask' ? 'Ask' : key === 'code' ? 'Code' : '';
+  }
+  function effectiveModeFor(context) {
+    if (!context) return normalizeModeName(mode);
+    if (context.isSubtask === true) {
+      var main = normalizeModeName(context.mainMode);
+      if (main === 'Ask') return 'Ask';
+      if (main === 'Code') return normalizeModeName(context.mode) === 'Code' ? 'Code' : 'Ask';
+      return '';
+    }
+    return normalizeModeName(context.mode);
+  }
+  function contextStillValid(context) {
+    if (!context) return true;
+    if (context.signal && context.signal.aborted) return false;
+    if (owner() !== context.owner) return false;
+    if (context.isSubtask === true) {
+      var mainMode = normalizeModeName(context.mainMode);
+      if (!mainMode || mode !== mainMode) return false;
+      return effectiveModeFor(context) !== '';
+    }
+    return mode === normalizeModeName(context.mode);
+  }
   async function buildModeSystemInjection(context) {
-    var requestMode = context ? context.mode : mode;
+    var requestMode = effectiveModeFor(context);
     if (requestMode !== 'Ask' && requestMode !== 'Code') return '';
     var config = context ? context.runtime : getRuntimeConfig();
     var base = (requestMode === 'Ask' ? config.askPrompt : config.codePrompt).trim();
@@ -128,7 +153,7 @@
     var parts = base ? [base] : [];
     var skipped = false;
     for (var item of config.mounts) {
-      if (signal.aborted || (context && (owner() !== context.owner || mode !== requestMode))) break;
+      if (signal.aborted || (context && !contextStillValid(context))) break;
       if (!item.enabled) continue;
       try {
         var response = await bridgePost('/file/read-mounted', { path: item.path }, signal);
@@ -138,14 +163,16 @@
         if (data.content.trim()) parts.push('【挂载规则：' + item.name + '】\n' + data.content);
       } catch (_) { skipped = true; }
     }
-    if (skipped && (!context || (!context.signal.aborted && owner() === context.owner && mode === requestMode))) {
+    if (skipped && (!context || contextStillValid(context))) {
       host.showToast('部分规则未载入');
     }
     return parts.join('\n\n');
   }
-  function getToolsSchema(targetMode) {
+  function getToolsSchema(targetMode, permissions, options) {
     var key = String(targetMode === undefined ? mode : targetMode || '').toLowerCase();
     if (key !== 'ask' && key !== 'code') return [];
+    var perms = normalizePermissions(permissions);
+    var isSubtask = !!(options && options.isSubtask === true);
     function definition(name, description, properties, required) {
       return { type: 'function', function: { name: name, description: description, parameters: {
         type: 'object', properties: properties, required: required || [], additionalProperties: false
@@ -180,6 +207,15 @@
         }, ['command'])
       );
     }
+    if (!isSubtask && perms.subtaskEnabled === true) {
+      schemas.push(definition('delegate_subtask',
+        key === 'ask' ? '派发后台子任务执行独立目标。主对话为只读模式时子任务固定为 ask 只读模式，禁止升级为 code。'
+          : '派发后台子任务执行独立目标，可指定 ask 只读或 code 代码模式。', {
+          goal: { type: 'string', description: '明确的子任务目标与期望输出格式。', minLength: 1, maxLength: 4000 },
+          mode: { type: 'string', enum: ['ask', 'code'], description: key === 'ask' ? '子任务运行模式；主对话为只读时强制 ask。' : '子任务运行模式，默认 ask。', default: 'ask' },
+          context: { type: 'string', description: '传给子任务的必要背景信息摘要。' }
+        }, ['goal']));
+    }
     return schemas;
   }
   function needsApproval(toolName, permissions) {
@@ -212,28 +248,40 @@
     } else if (toolName === 'run_command') {
       summary = typeof data.command === 'string' ? data.command : '';
       if (Number.isSafeInteger(data.timeoutMs)) detail = '超时：' + data.timeoutMs + ' ms';
+    } else if (toolName === 'delegate_subtask') {
+      var requested = String(data.mode || 'ask').toLowerCase() === 'code' ? 'code' : 'ask';
+      var targetMode = normalizeModeName(mode) === 'Ask' ? 'ask' : requested;
+      var goal = typeof data.goal === 'string' ? data.goal : '';
+      var background = typeof data.context === 'string' ? data.context : '';
+      summary = '模式：' + targetMode + ' · ' + (goal.length > 120 ? goal.slice(0, 120) + '…' : goal);
+      detail = '子任务模式：' + targetMode + '\n子任务目标：\n' + goal + (background ? '\n\n背景信息：\n' + background : '');
     } else {
       try { detail = JSON.stringify(data, null, 2); } catch (_) { detail = ''; }
     }
     return { tool: toolName, label: label, summary: summary, detail: detail };
   }
   var mode = 'Normal';
-  var settings = new WeakMap();
-  var subChatPermissions = new WeakMap();
   var runs = new WeakMap();
   var logs = [];
   var active = null;
   var capsule, modeButton, menu, menuOwner, configuring;
+  // 权限与工作区直接落在 subChat 字段，随会话一起持久化；本模块不再使用内存缓存。
   function getPermissions(sub) {
     var target = sub === undefined ? owner() : sub;
     if (!target || typeof target !== 'object') return normalizePermissions(defaultPermissions);
-    return normalizePermissions(subChatPermissions.get(target));
+    return normalizePermissions(target.agentPermissions);
   }
   function setPermission(sub, key, value) {
-    if (!sub || typeof sub !== 'object' || !Object.hasOwn(defaultPermissions, key)) return;
+    if (!sub || typeof sub !== 'object' || !Object.hasOwn(defaultPermissions, key)) return false;
     var current = getPermissions(sub);
     current[key] = value === true;
-    subChatPermissions.set(sub, current);
+    sub.agentPermissions = current;
+    return true;
+  }
+  function persistSubChat(sub) {
+    if (typeof host.persistAgentSubChat === 'function') return host.persistAgentSubChat(sub) !== false;
+    if (typeof host.saveCurrentSession === 'function') return host.saveCurrentSession() !== false;
+    return false;
   }
   var icons = {
     Normal: 'M12 4v3M9 4h3M5 8h14v12H5zM2 12v4m20-4v4M9 13h.01M15 13h.01M9 17h6',
@@ -252,9 +300,8 @@
   var logOwners = new WeakMap();
   function record(event, tool, code, sub) {
     sub = sub === undefined ? owner() : sub;
-    var config = settings.get(sub);
     var entry = Object.freeze({ time: new Date().toLocaleTimeString('zh-CN'), event: event, mode: mode,
-      tool: tool || '', code: code || '', workspaceReady: !!(config && config.workspacePath) });
+      tool: tool || '', code: code || '', workspaceReady: !!(sub && typeof sub.workspacePath === 'string' && sub.workspacePath) });
     logs.push(entry);
     logOwners.set(entry, sub);
     if (logs.length > 100) logs.shift();
@@ -329,26 +376,29 @@
     return null;
   }
   function checkActiveContext() {
-    if (active && (owner() !== active.owner || settings.get(active.owner) !== active.config || mode !== active.mode)) {
+    if (active && (owner() !== active.owner ||
+      (active.owner && (active.owner.workspacePath || '') !== active.workspacePath) ||
+      mode !== active.mode)) {
       active.invalidated = true;
       active.controller.abort();
     }
   }
   async function executeTool(tool, args, context) {
-    if (context && (context.signal.aborted || owner() !== context.owner || mode !== context.mode)) {
+    if (context && !contextStillValid(context)) {
       return result('STALE_CONTEXT', allTools.includes(tool) ? tool : '');
     }
+    var effectiveMode = effectiveModeFor(context);
     var known = typeof tool === 'string' && Object.hasOwn(tools, tool);
     if (!known) tool = '';
-    if (mode === 'Normal') return result('MODE_DISABLED', tool);
+    if (!effectiveMode) return result('MODE_DISABLED', tool);
     if (!known) return result('UNKNOWN_TOOL', tool);
     var mutates = writeTools.includes(tool) || commandTools.includes(tool);
-    if (mutates && mode !== 'Code') return result('READ_ONLY', tool);
+    if (mutates && effectiveMode !== 'Code') return result('READ_ONLY', tool);
     var operation = validate(tool, args);
     if (!operation) return result('INVALID_ARGS', tool);
     var sub = owner();
-    var config = sub && settings.get(sub);
-    if (!config || !config.workspacePath) return result('WORKSPACE_NOT_READY', tool);
+    var workspacePath = sub && typeof sub.workspacePath === 'string' ? sub.workspacePath : '';
+    if (!workspacePath || !mountPath(workspacePath)) return result('WORKSPACE_NOT_READY', tool);
     if (window.location.origin !== desktopOrigin) return result('DESKTOP_ONLY', tool);
     if (!bridgeToken) return result('AUTH_REQUIRED', tool);
     var configForRun = context && context.runtime || runtime;
@@ -366,14 +416,14 @@
       ? (operation.args.timeoutMs || 30000) + 10000
       : writeTools.includes(tool) ? 15000 : 8000;
     var controller = new AbortController();
-    var request = { owner: sub, config: config, mode: mode, controller: controller, invalidated: false };
+    var request = { owner: sub, workspacePath: workspacePath, mode: mode, controller: controller, invalidated: false };
     active = request;
     var cancel = function () { request.invalidated = true; controller.abort(); };
     if (context) context.signal.addEventListener('abort', cancel, { once: true });
     var timer = window.setTimeout(function () { controller.abort(); }, fetchTimeout);
     try {
       var response = await bridgePost('/tool/execute', {
-        toolName: tool, args: operation.args, workspacePath: config.workspacePath
+        toolName: tool, args: operation.args, workspacePath: workspacePath
       }, controller.signal);
       if (!response.ok) {
         var errDetail = '';
@@ -433,8 +483,8 @@
     menu.querySelector('#agent-options-logs').textContent = lines.join('\n') || '暂无日志';
   }
   function syncWorkspace() {
-    var config = settings.get(menuOwner);
-    menu.querySelector('#agent-workspace-path').value = config ? config.workspacePath : '';
+    var sub = menuOwner;
+    menu.querySelector('#agent-workspace-path').value = sub && typeof sub.workspacePath === 'string' ? sub.workspacePath : '';
   }
   function syncSubChatPermissions() {
     var container = menu && menu.querySelector('#agent-subchat-permissions');
@@ -508,7 +558,7 @@
     if (configuring || (folder && !sub) || sub !== owner()) return;
     if (window.location.origin !== desktopOrigin) return host.showToast(messages.DESKTOP_ONLY);
     if (!bridgeToken) return host.showToast(messages.AUTH_REQUIRED);
-    var before = settings.get(sub);
+    var before = sub && typeof sub.workspacePath === 'string' ? sub.workspacePath : '';
     var controller = new AbortController();
     var cancel = function () { controller.abort(); };
     var timer = window.setTimeout(cancel, 125000);
@@ -525,8 +575,10 @@
       if (controller.signal.aborted || !menu.open || menuOwner !== sub || owner() !== sub || data.canceled) return;
       if (!mountPath(data.path)) return host.showToast('选择结果无效');
       if (folder) {
-        if (settings.get(sub) !== before) return;
-        settings.set(sub, { workspacePath: data.path });
+        var current = sub && typeof sub.workspacePath === 'string' ? sub.workspacePath : '';
+        if (current !== before) return;
+        sub.workspacePath = data.path;
+        if (!persistSubChat(sub)) host.showToast('设置保存失败');
         runs.delete(sub);
         checkActiveContext();
         syncWorkspace();
@@ -667,7 +719,8 @@
       reset.onclick = async function () {
         var sub = menuOwner;
         if (!sub || !await window.showAppConfirm('清除当前工作区？', { title: '重置路径' }) || !menu.open || menuOwner !== sub || owner() !== sub) return;
-        settings.delete(sub);
+        delete sub.workspacePath;
+        if (!persistSubChat(sub)) host.showToast('设置保存失败');
         runs.delete(sub);
         if (configuring) configuring.abort();
         checkActiveContext();
@@ -682,6 +735,7 @@
         input.onchange = function () {
           if (!menuOwner || menuOwner !== owner()) { syncSubChatPermissions(); return; }
           setPermission(menuOwner, input.dataset.permKey, input.checked);
+          if (!persistSubChat(menuOwner)) host.showToast('设置保存失败');
           syncSubChatPermissions();
         };
       });

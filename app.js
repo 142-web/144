@@ -1308,12 +1308,24 @@
       }
       return true;
     },
-    // Agent 只读获取当前子对话身份；选定工作区与会话令牌仅在模块内存中关联。
+    // Agent 获取当前子对话身份；工作区与权限直接落在 subChat 字段并随会话持久化。
     getActiveSubChatForAgent: function () {
       var session = getCurrentSession();
       return session && Array.isArray(session.subChats) ? session.subChats.find(function (sub) {
         return sub.id === session.activeSubChatId;
       }) || null : null;
+    },
+    // Agent 子对话工作区与权限即时落盘；只写存储与云同步时间，不重绘聊天区。
+    persistAgentSubChat: function (sub) {
+      var session = getCurrentSession();
+      if (!session || getSession(session.id) !== session) return false;
+      if (Array.isArray(session.subChats) && session.subChats.length &&
+          (!sub || session.subChats.indexOf(sub) === -1)) return false;
+      syncActiveSubMessages(session, false);
+      if (persistSessions() === false) return false;
+      touchLastModified();
+      scheduleCloudUpload();
+      return true;
     },
     loadAgentConfig: function () {
       try { return JSON.parse(localStorage.getItem(STATE_STORAGE.agentConfig)); }
@@ -10968,6 +10980,392 @@
     });
   }
 
+  var AGENT_SUBTASK_REPORT_RULE = '你正在执行独立后台子任务：只使用已授权的工具，完成后用简体中文给出精简可执行的结果与格式，不要复述思考过程。';
+
+  function normalizeSubtaskArgs(args, mainMode) {
+    if (!args || typeof args !== 'object' || Array.isArray(args)) {
+      return { ok: false, error: '子任务参数必须是对象' };
+    }
+    var fields = Object.keys(args);
+    if (fields.some(function (field) { return field !== 'goal' && field !== 'mode' && field !== 'context'; })) {
+      return { ok: false, error: '子任务参数包含未知字段' };
+    }
+    if (typeof args.goal !== 'string' || !args.goal.trim()) {
+      return { ok: false, error: '子任务缺少明确目标' };
+    }
+    var goal = args.goal.trim();
+    if (goal.length > 4000) return { ok: false, error: '子任务目标过长' };
+    var mode = 'ask';
+    if (args.mode !== undefined) {
+      if (typeof args.mode !== 'string') return { ok: false, error: '子任务模式无效' };
+      var rawMode = args.mode.trim().toLowerCase();
+      if (rawMode && rawMode !== 'ask' && rawMode !== 'code') return { ok: false, error: '子任务模式无效' };
+      if (rawMode) mode = rawMode;
+    }
+    if (String(mainMode || '').toLowerCase() === 'ask') mode = 'ask';
+    var context = '';
+    if (args.context !== undefined) {
+      if (typeof args.context !== 'string') return { ok: false, error: '子任务背景信息无效' };
+      context = args.context.trim();
+      if (context.length > 8000) context = context.slice(0, 8000);
+    }
+    return { ok: true, goal: goal, mode: mode, context: context };
+  }
+
+  function resolveSubtaskTarget(runtimeConfig, fallbackProvider, fallbackModel) {
+    var pid = runtimeConfig && typeof runtimeConfig.subtaskProviderId === 'string' ? runtimeConfig.subtaskProviderId.trim() : '';
+    var mid = runtimeConfig && typeof runtimeConfig.subtaskModel === 'string' ? runtimeConfig.subtaskModel.trim() : '';
+    if (pid && mid) {
+      var provider = getProviderById(pid);
+      if (isProviderAvailable(provider)) {
+        var model = findProviderModel(provider, mid);
+        if (model) return { provider: provider, model: model, dedicated: true };
+      }
+    }
+    return { provider: fallbackProvider, model: fallbackModel, dedicated: false };
+  }
+
+  function subtaskCardMeta(normalized) {
+    var modeText = normalized.mode === 'code' ? 'code 代码模式' : 'ask 只读模式';
+    var goal = normalized.goal.length > 120 ? normalized.goal.slice(0, 120) + '…' : normalized.goal;
+    return { label: '后台子任务（' + modeText + '）', summary: '目标：' + goal };
+  }
+
+  function createAgentSubtaskCard(meta) {
+    var card = document.createElement('div');
+    card.className = 'agent-approval-card agent-subtask-card';
+    card.dataset.state = 'running';
+    var head = document.createElement('div');
+    head.className = 'agent-approval-head';
+    var titleWrap = document.createElement('span');
+    titleWrap.className = 'agent-approval-title';
+    titleWrap.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16v12H4z"/><path d="M8 10h8M8 14h5"/></svg>';
+    var labelEl = document.createElement('span');
+    labelEl.textContent = meta && meta.label ? meta.label : '后台子任务';
+    titleWrap.appendChild(labelEl);
+    var statusEl = document.createElement('span');
+    statusEl.className = 'agent-approval-status';
+    statusEl.textContent = '子任务准备中';
+    head.append(titleWrap, statusEl);
+    card.appendChild(head);
+    if (meta && meta.summary) {
+      var summary = document.createElement('div');
+      summary.className = 'agent-approval-summary';
+      summary.textContent = meta.summary;
+      summary.title = meta.summary;
+      card.appendChild(summary);
+    }
+    return card;
+  }
+
+  function mountAgentSubtaskCard(task, bubble, meta) {
+    var card = createAgentSubtaskCard(meta);
+    task.approvalCard = card;
+    if (bubble && bubble.isConnected && (!task.isViewingTarget || task.isViewingTarget())) {
+      mountAgentApprovalCard(bubble, card);
+      if (!userScrolledUp) scrollToBottom();
+    }
+    return card;
+  }
+
+  function parseSubtaskJson(json) {
+    if (json.error) {
+      throw new Error('接口返回错误：' + (json.error.message || JSON.stringify(json.error)));
+    }
+    var calls = new Map();
+    var fullChoice = json.choices && json.choices[0];
+    collectAgentToolCalls(calls, fullChoice && fullChoice.message && fullChoice.message.tool_calls, true);
+    var toolCalls = Array.from(calls.keys()).sort(function (a, b) { return a - b; })
+      .map(function (index) { return calls.get(index); });
+    return { content: extractFullContent(json), reasoning: extractFullReasoning(json), toolCalls: toolCalls };
+  }
+
+  function parseSubtaskResponse(rawText, contentType) {
+    var text = typeof rawText === 'string' ? rawText : '';
+    if (String(contentType || '').indexOf('text/event-stream') === -1) {
+      var json = safeJsonParse(text);
+      if (json) return parseSubtaskJson(json);
+    }
+    var content = '';
+    var reasoning = '';
+    var calls = new Map();
+    text.split(/\r?\n/).forEach(function (line) {
+      if (line.indexOf('data:') !== 0) return;
+      var payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') return;
+      var chunk = safeJsonParse(payload);
+      if (!chunk) return;
+      if (chunk.error) throw new Error('接口返回错误：' + (chunk.error.message || JSON.stringify(chunk.error)));
+      var choice = chunk.choices && chunk.choices[0];
+      if (!choice) return;
+      var delta = choice.delta || choice.message || null;
+      if (delta) {
+        collectAgentToolCalls(calls, delta.tool_calls, !choice.delta);
+        if (typeof delta.reasoning_content === 'string') reasoning += delta.reasoning_content;
+        else if (typeof delta.reasoning === 'string') reasoning += delta.reasoning;
+      }
+      content += extractFullContent(chunk);
+    });
+    var toolCalls = Array.from(calls.keys()).sort(function (a, b) { return a - b; })
+      .map(function (index) { return calls.get(index); });
+    return { content: content, reasoning: reasoning, toolCalls: toolCalls };
+  }
+
+  function normalizeSubtaskToolCalls(rawCalls) {
+    if (!Array.isArray(rawCalls) || !rawCalls.length) return [];
+    var ids = new Set();
+    var normalized = [];
+    for (var i = 0; i < rawCalls.length; i++) {
+      var tc = rawCalls[i];
+      if (!tc || !tc.function || typeof tc.function.name !== 'string' || !tc.function.name.trim()) return null;
+      if (tc.type && tc.type !== 'function') return null;
+      var id = typeof tc.id === 'string' && tc.id.trim() ? tc.id.trim() : 'call_sub_' + Date.now() + '_' + i;
+      if (ids.has(id)) return null;
+      ids.add(id);
+      var argText = typeof tc.function.arguments === 'string'
+        ? tc.function.arguments
+        : JSON.stringify(tc.function.arguments === undefined ? {} : tc.function.arguments);
+      normalized.push({ id: id, type: 'function', function: { name: tc.function.name.trim(), arguments: argText } });
+    }
+    return normalized;
+  }
+
+  async function runAgentSubtask(options) {
+    var task = options.task;
+    var bubble = options.bubble;
+    var agent = options.agent;
+    var agentContext = options.agentContext;
+    var agentMode = options.agentMode;
+    var activeProvider = options.activeProvider;
+    var activeModel = options.activeModel;
+    var normalized = options.args;
+    var signal = task.controller.signal;
+    var runtimeConfig = agentContext.runtime || agent.getRuntimeConfig();
+    var target = resolveSubtaskTarget(runtimeConfig, activeProvider, activeModel);
+    var provider = target.provider;
+    var model = target.model;
+    var effectiveMode = normalized.mode === 'code' ? 'code' : 'ask';
+    var effectiveTitle = effectiveMode === 'code' ? 'Code' : 'Ask';
+    var subtaskContext = {
+      owner: agentContext.owner,
+      mode: effectiveTitle,
+      mainMode: agentMode,
+      isSubtask: true,
+      signal: signal,
+      runtime: runtimeConfig
+    };
+
+    var statusCard = options.approvalCard || null;
+    if (statusCard) {
+      updateAgentApprovalCard(statusCard, 'running', '子任务准备中');
+      task.approvalCard = statusCard;
+    } else {
+      statusCard = mountAgentSubtaskCard(task, bubble, subtaskCardMeta(normalized));
+    }
+    var setProgress = function (text) {
+      if (statusCard) updateAgentApprovalCard(statusCard, 'running', text);
+    };
+    var finishWith = function (state, statusText, payload) {
+      if (statusCard) updateAgentApprovalCard(statusCard, state, statusText);
+      task.approvalCard = null;
+      return payload;
+    };
+    var isAborted = function () { return signal.aborted; };
+    var contextValid = function () {
+      if (signal.aborted) return false;
+      if (window.MyChat.getActiveSubChatForAgent() !== agentContext.owner) return false;
+      return agent.getMode() === agentMode;
+    };
+
+    var modePrompt = '';
+    try {
+      modePrompt = await agent.buildModeSystemInjection(subtaskContext);
+    } catch (_) {
+      modePrompt = '';
+    }
+    if (isAborted()) return finishWith('aborted', '已取消', { ok: false, error: '请求已中止' });
+    if (!contextValid()) return finishWith('aborted', '已取消', { ok: false, error: '子任务上下文已变更' });
+
+    var localMessages = [];
+    var systemText = [modePrompt, AGENT_SUBTASK_REPORT_RULE].filter(function (part) { return !!part; }).join('\n\n');
+    if (systemText) localMessages.push({ role: 'system', content: systemText });
+    localMessages.push({
+      role: 'user',
+      content: '子任务目标：\n' + normalized.goal + (normalized.context ? '\n\n背景信息：\n' + normalized.context : '')
+    });
+
+    var permissions = typeof agent.getPermissions === 'function' ? agent.getPermissions(subtaskContext.owner) : null;
+    var toolProtocol = provider.apiType !== 'anthropic' && provider.apiType !== 'gemini';
+    var schemas = toolProtocol && typeof agent.getToolsSchema === 'function'
+      ? agent.getToolsSchema(effectiveTitle, permissions, { isSubtask: true })
+      : [];
+    var offeredNames = new Set();
+    schemas.forEach(function (schema) {
+      if (schema && schema.function && typeof schema.function.name === 'string') offeredNames.add(schema.function.name);
+    });
+
+    var endpoint = buildChatUrl(provider.baseUrl);
+    var fetchImpl = window.MyChatProviders ? window.MyChatProviders.fetch.bind(null, provider) : fetch;
+    var maxSteps = Math.max(1, runtimeConfig.maxSteps || agent.maxSteps || 12);
+    var maxErrors = Math.max(1, runtimeConfig.maxConsecutiveErrors || 3);
+    var steps = 0;
+    var consecutiveErrors = 0;
+    var forceSummary = false;
+    var finalSummary = '';
+
+    try {
+      while (true) {
+        if (isAborted()) return finishWith('aborted', '已取消', { ok: false, error: '请求已中止' });
+        if (!contextValid()) return finishWith('aborted', '已取消', { ok: false, error: '子任务上下文已变更' });
+        setProgress('子任务执行中（第 ' + (steps + 1) + ' 步）...');
+
+        var offerTools = offeredNames.size > 0 && !forceSummary && steps < maxSteps;
+        var body = { model: model.id, messages: localMessages, stream: false };
+        if (offerTools) {
+          body.tools = schemas;
+          body.tool_choice = 'auto';
+        }
+        var response;
+        try {
+          response = await fetchImpl(endpoint, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer ' + provider.apiKey,
+              'Accept': 'application/json'
+            },
+            signal: signal,
+            body: JSON.stringify(body)
+          });
+        } catch (netErr) {
+          if (isAborted()) return finishWith('aborted', '已取消', { ok: false, error: '请求已中止' });
+          throw new Error('网络请求失败：' + (netErr && netErr.message ? netErr.message : netErr));
+        }
+        if (isAborted()) return finishWith('aborted', '已取消', { ok: false, error: '请求已中止' });
+        if (!response.ok) {
+          var errBody = '';
+          try { errBody = await response.text(); } catch (_) { errBody = ''; }
+          throw new Error(describeHttpError(response.status, response.statusText, errBody));
+        }
+        var rawText = await response.text();
+        if (isAborted()) return finishWith('aborted', '已取消', { ok: false, error: '请求已中止' });
+        var contentType = (response.headers.get('content-type') || '').toLowerCase();
+        var parsed = parseSubtaskResponse(rawText, contentType);
+        var toolCalls = normalizeSubtaskToolCalls(parsed.toolCalls);
+        if (toolCalls === null) throw new Error('子任务工具调用格式无效');
+
+        if (!toolCalls.length) {
+          finalSummary = String(parsed.content || '').trim();
+          if (!finalSummary) throw new Error('子任务接口未返回任何文本内容');
+          break;
+        }
+        if (!offerTools) {
+          finalSummary = String(parsed.content || '').trim();
+          if (!finalSummary) throw new Error('子任务返回了未授权的工具调用');
+          break;
+        }
+
+        localMessages.push({ role: 'assistant', content: parsed.content || null, tool_calls: toolCalls });
+
+        for (var i = 0; i < toolCalls.length; i++) {
+          var tc = toolCalls[i];
+          var fnName = tc.function.name;
+          if (!offeredNames.has(fnName) || fnName === 'delegate_subtask') {
+            throw new Error('子任务返回了未授权的工具调用');
+          }
+          if (isAborted()) return finishWith('aborted', '已取消', { ok: false, error: '请求已中止' });
+          if (!contextValid()) return finishWith('aborted', '已取消', { ok: false, error: '子任务上下文已变更' });
+          var resultString = '已达步数上限，未执行';
+          var toolCard = null;
+          var rejectedByUser = false;
+          if (steps < maxSteps) {
+            steps++;
+            setProgress('子任务执行中（第 ' + steps + ' 步）...');
+            try {
+              var parsedArgs;
+              try { parsedArgs = JSON.parse(tc.function.arguments); }
+              catch (_) { throw new Error('工具参数不是有效的 JSON'); }
+              if (!parsedArgs || typeof parsedArgs !== 'object' || Array.isArray(parsedArgs)) {
+                throw new Error('工具参数必须是对象');
+              }
+              var freshPerms = typeof agent.getPermissions === 'function' ? agent.getPermissions(subtaskContext.owner) : permissions;
+              var needConfirm = typeof agent.needsApproval === 'function' ? agent.needsApproval(fnName, freshPerms) : true;
+              if (needConfirm) {
+                var meta = typeof agent.getActionMeta === 'function'
+                  ? agent.getActionMeta(fnName, parsedArgs)
+                  : { tool: fnName, label: fnName, summary: '', detail: tc.function.arguments };
+                meta = Object.assign({}, meta, { label: '[子任务] ' + (meta.label || fnName) });
+                var approval = await requestAgentApproval(task, meta, function () { return bubble; }, signal);
+                toolCard = approval.card || null;
+                task.approvalCard = statusCard;
+                if (approval.decision === 'aborted' || isAborted()) {
+                  if (toolCard) updateAgentApprovalCard(toolCard, 'aborted', '已取消');
+                  return finishWith('aborted', '已取消', { ok: false, error: '请求已中止' });
+                }
+                if (approval.decision === 'rejected') {
+                  rejectedByUser = true;
+                  resultString = JSON.stringify({ ok: false, rejected: true, error: '用户拒绝了本次操作' });
+                  if (toolCard && toolCard.dataset.state === 'pending') {
+                    updateAgentApprovalCard(toolCard, 'rejected', '已拒绝');
+                  }
+                } else {
+                  setProgress('子任务执行中（第 ' + steps + ' 步）...');
+                }
+              }
+              if (!rejectedByUser) {
+                if (isAborted()) return finishWith('aborted', '已取消', { ok: false, error: '请求已中止' });
+                if (!contextValid()) return finishWith('aborted', '已取消', { ok: false, error: '子任务上下文已变更' });
+                var toolResult = await agent.execute(fnName, parsedArgs, subtaskContext);
+                if (!toolResult || !toolResult.ok) {
+                  if (toolCard) updateAgentApprovalCard(toolCard, 'error', '失败');
+                  throw new Error(toolResult && toolResult.message || '工具执行失败');
+                }
+                if (toolCard) updateAgentApprovalCard(toolCard, 'approved', '已完成');
+                resultString = typeof toolResult.data === 'string' ? toolResult.data : JSON.stringify(toolResult.data) || '';
+                consecutiveErrors = 0;
+              }
+            } catch (toolError) {
+              if (isAborted()) {
+                if (toolCard) updateAgentApprovalCard(toolCard, 'aborted', '已取消');
+                return finishWith('aborted', '已取消', { ok: false, error: '请求已中止' });
+              }
+              if (toolCard && toolCard.dataset.state === 'running') {
+                updateAgentApprovalCard(toolCard, 'error', '失败');
+              }
+              consecutiveErrors++;
+              resultString = '工具错误：' + (toolError && toolError.message || '工具执行失败');
+            }
+            setProgress('子任务执行中（第 ' + steps + ' 步）...');
+          }
+          if (isAborted()) return finishWith('aborted', '已取消', { ok: false, error: '请求已中止' });
+          if (!contextValid()) return finishWith('aborted', '已取消', { ok: false, error: '子任务上下文已变更' });
+          localMessages.push({ role: 'tool', tool_call_id: tc.id, name: fnName, content: resultString });
+          if (consecutiveErrors >= maxErrors) {
+            return finishWith('error', '子任务失败', { ok: false, error: '子任务工具连续报错，已暂停' });
+          }
+        }
+
+        if (steps >= maxSteps) {
+          forceSummary = true;
+          localMessages.push({
+            role: 'system',
+            content: '已达到最大工具调用步数，请立即基于已获取的信息直接总结回答，禁止再调用工具'
+          });
+        }
+      }
+      return finishWith('approved', '子任务完成（' + steps + ' 步）', {
+        ok: true,
+        mode: effectiveMode,
+        model: model.id,
+        steps: steps,
+        summary: finalSummary
+      });
+    } catch (err) {
+      if (isAborted()) return finishWith('aborted', '已取消', { ok: false, error: '请求已中止' });
+      return finishWith('error', '子任务失败', { ok: false, error: err && err.message ? err.message : String(err) });
+    }
+  }
+
   async function requestAssistantAttempt(session, options) {
     var opts = options && typeof options === 'object' ? options : {};
     var targetSession = session;
@@ -11296,7 +11694,8 @@
         var body = { model: activeModel.id, messages: wireMessages, stream: isStreamMode };
         roundOffersTools = canUseAgent() && !agentForceSummary && retryCount === 0;
         if (roundOffersTools) {
-          body.tools = agent.getToolsSchema(agentMode);
+          var roundPerms = typeof agent.getPermissions === 'function' ? agent.getPermissions(agentContext.owner) : null;
+          body.tools = agent.getToolsSchema(agentMode, roundPerms, { isSubtask: false });
           body.tool_choice = 'auto';
         }
 
@@ -11650,6 +12049,13 @@
                 catch (_) { throw new Error('工具参数不是有效的 JSON'); }
                 if (!parsedArgs || typeof parsedArgs !== 'object' || Array.isArray(parsedArgs)) throw new Error('工具参数必须是对象');
                 var currentPerms = typeof agent.getPermissions === 'function' ? agent.getPermissions(agentContext.owner) : null;
+                var isDelegate = fnName === 'delegate_subtask';
+                var subtaskArgs = null;
+                if (isDelegate) {
+                  if (!currentPerms || currentPerms.subtaskEnabled !== true) throw new Error('未启用后台子任务');
+                  subtaskArgs = normalizeSubtaskArgs(parsedArgs, agentMode);
+                  if (!subtaskArgs.ok) throw new Error(subtaskArgs.error);
+                }
                 var needConfirm = typeof agent.needsApproval === 'function' ? agent.needsApproval(fnName, currentPerms) : true;
                 var userRejected = false;
                 if (needConfirm) {
@@ -11675,21 +12081,43 @@
                   }
                 }
                 if (!userRejected) {
-                  task.latestRender = { content: '正在调用工具…' };
+                  task.latestRender = { content: isDelegate ? '正在派发子任务…' : '正在调用工具…' };
                   bubble._latestRender = task.latestRender;
                   if (isCurrentSession(targetSession, targetSubChatId) && task.isViewingTarget() && bubble.isConnected) {
                     renderAssistantBubble(bubble, task.latestRender, false);
                   }
-                  var toolResult = await agent.execute(fnName, parsedArgs, agentContext);
-                  if (!toolResult || !toolResult.ok) {
-                    if (approvalCard) updateAgentApprovalCard(approvalCard, 'error', '失败');
+                  if (isDelegate) {
+                    var subtaskResult = await runAgentSubtask({
+                      task: task,
+                      bubble: bubble,
+                      agent: agent,
+                      agentContext: agentContext,
+                      agentMode: agentMode,
+                      activeProvider: activeProvider,
+                      activeModel: activeModel,
+                      args: subtaskArgs,
+                      approvalCard: approvalCard
+                    });
                     task.approvalCard = null;
-                    throw new Error(toolResult && toolResult.message || '工具执行失败');
+                    if (task.controller.signal.aborted) throw new Error('请求已中止');
+                    resultString = JSON.stringify(subtaskResult);
+                    if (subtaskResult && subtaskResult.ok) {
+                      consecutiveToolErrors = 0;
+                    } else {
+                      consecutiveToolErrors++;
+                    }
+                  } else {
+                    var toolResult = await agent.execute(fnName, parsedArgs, agentContext);
+                    if (!toolResult || !toolResult.ok) {
+                      if (approvalCard) updateAgentApprovalCard(approvalCard, 'error', '失败');
+                      task.approvalCard = null;
+                      throw new Error(toolResult && toolResult.message || '工具执行失败');
+                    }
+                    if (approvalCard) updateAgentApprovalCard(approvalCard, 'approved', '已完成');
+                    task.approvalCard = null;
+                    resultString = typeof toolResult.data === 'string' ? toolResult.data : JSON.stringify(toolResult.data) || '';
+                    consecutiveToolErrors = 0;
                   }
-                  if (approvalCard) updateAgentApprovalCard(approvalCard, 'approved', '已完成');
-                  task.approvalCard = null;
-                  resultString = typeof toolResult.data === 'string' ? toolResult.data : JSON.stringify(toolResult.data) || '';
-                  consecutiveToolErrors = 0;
                 }
               } catch (toolError) {
                 if (task.controller.signal.aborted) throw toolError;

@@ -1295,6 +1295,8 @@ body {
 body.dark-mode .agent-approval-btn.is-approve { color: #5ad1aa; }
 body.dark-mode .agent-approval-btn.is-reject { color: #ff8b94; }
 .agent-approval-btn:disabled { opacity: .45; cursor: not-allowed; }
+.agent-subtask-card { border-style: dashed; }
+.agent-subtask-card[data-state="running"] .agent-approval-summary { max-height: 3.4em; }
 
 /* ===================================================================
    消息底部统计小字栏：时间 / 模型 / Token / 缓存 / 耗时
