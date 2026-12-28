@@ -22,7 +22,7 @@
   var settingsDraft = { sync: null, chatFontSizeDesktop: 15, chatFontSizeMobile: 14 };
   var toolbarDefaults = {
     topBar: ['title', 'preset', 'search', 'theme', 'sync', 'settings'],
-    aboveInput: ['retry', 'image-gen', 'batch-msg'],
+    aboveInput: ['retry', 'image-gen', 'batch-msg', 'agent-mode'],
     belowInput: ['quick-reply', 'session-params', 'token-stat', 'model-select']
   };
   var S3_CONFIG_FIELDS = ['s3Endpoint', 's3Bucket', 's3AccessKey', 's3SecretKey'];
@@ -1308,6 +1308,14 @@
       }
       return true;
     },
+    // Agent 只读获取当前子对话身份；路径和鉴权配置由模块保存在内存中。
+    getActiveSubChatForAgent: function () {
+      var session = getCurrentSession();
+      return session && Array.isArray(session.subChats) ? session.subChats.find(function (sub) {
+        return sub.id === session.activeSubChatId;
+      }) || null : null;
+    },
+    initToolbarSorting: initToolbarSorting,
     // 全局轻提示（模块内统一使用）
     showToast: showToast,
     // 会议时间线复用宿主 Markdown 与离线降级，不复制解析器。
@@ -13085,6 +13093,7 @@
       e.preventDefault(); toggleToolbarCompact(item);
     });
   }
+  var toolbarSortingInitialized = false;
   function initToolbarSorting() {
     function discover() {
       var retry = document.querySelector('.auto-retry-toolbar');
@@ -13103,6 +13112,8 @@
       applyToolbarOrder();
     }
     discover();
+    if (toolbarSortingInitialized) return;
+    toolbarSortingInitialized = true;
     // 只观察宿主挂载区的子节点；排序无变化时不写 DOM，避免观察循环。
     var observer = new MutationObserver(discover);
     var composer = document.querySelector('.composer');

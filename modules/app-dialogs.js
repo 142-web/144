@@ -114,6 +114,7 @@
     title.textContent = active.options.title || (active.kind === 'confirm' ? '确认操作' : active.kind === 'prompt' ? '输入内容' : '提示');
     message.textContent = active.message;
     input.hidden = active.kind !== 'prompt';
+    input.type = active.kind === 'prompt' && active.options.inputType === 'password' ? 'password' : 'text';
     input.value = active.value;
     input.placeholder = active.options.placeholder || '';
     cancel.hidden = active.kind === 'alert';
@@ -138,7 +139,9 @@
     root.hidden = true;
     reset();
     focus(item.previousFocus);
-    item.resolve(item.kind === 'prompt' ? (ok ? input.value : null) : item.kind === 'confirm' ? ok : undefined);
+    var value = input.value;
+    input.value = '';
+    item.resolve(item.kind === 'prompt' ? (ok ? value : null) : item.kind === 'confirm' ? ok : undefined);
     // 先让调用方的 await 继续，再显示后续排队弹窗。
     Promise.resolve().then(next);
   }

@@ -6910,7 +6910,17 @@ body:not(.dark-mode) .plugin-dialogue-quote { color: #c2410c; }
 
 /* === [ANCHOR: CSS_AUTO_RETRY] 自动重新回复工具栏与可视化设置 === */
 .auto-retry-toolbar { display: flex; flex-direction: row; align-items: center; width: 100%; gap: 8px; min-width: 0; flex-wrap: nowrap; }
-.auto-retry-group { display: inline-flex; align-items: center; border: 1px solid var(--border); border-radius: 20px; background: var(--panel); overflow: hidden; flex-shrink: 0; }
+.auto-retry-group, .agent-mode-capsule { display: inline-flex; align-items: center; border: 1px solid var(--border); border-radius: 20px; background: var(--panel); overflow: hidden; flex-shrink: 0; }
+.toolbar-track > .agent-mode-capsule.is-compact { padding: 0; }
+.agent-mode-capsule button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-height: 30px; padding: 6px 7px; border: 0; background: transparent; color: inherit; cursor: pointer; font: inherit; font-size: 12px; }
+.agent-mode-capsule button:hover { background: #8882; }
+.agent-mode-capsule button:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
+.agent-mode-capsule button + button { border-left: 1px solid var(--border); color: var(--text-muted); }
+.agent-mode-capsule .agent-mode-switch { color: var(--text-muted); }
+.agent-mode-capsule[data-mode="Ask"] .agent-mode-switch { color: #2468bb; }
+.agent-mode-capsule[data-mode="Code"] .agent-mode-switch { color: #a84c13; }
+body.dark-mode .agent-mode-capsule[data-mode="Ask"] .agent-mode-switch { color: #7bb7ff; }
+body.dark-mode .agent-mode-capsule[data-mode="Code"] .agent-mode-switch { color: #ffad73; }
 .auto-retry-group button, .auto-retry-dialog button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 30px; border: 0; background: transparent; color: inherit; padding: 6px 9px; cursor: pointer; }
 .auto-retry-group button + button { border-left: 1px solid var(--border); }
 .auto-retry-group button:hover, .auto-retry-dialog button:hover { background: #8882; }
