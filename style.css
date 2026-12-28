@@ -6930,6 +6930,24 @@ body:not(.dark-mode) .plugin-dialogue-quote { color: #c2410c; }
 .agent-mode-capsule[data-mode="Code"] .agent-mode-switch { color: #a84c13; }
 body.dark-mode .agent-mode-capsule[data-mode="Ask"] .agent-mode-switch { color: #7bb7ff; }
 body.dark-mode .agent-mode-capsule[data-mode="Code"] .agent-mode-switch { color: #ffad73; }
+.agent-console.modal { inset: 0; width: 100%; height: 100%; max-width: none; max-height: none; box-sizing: border-box; margin: 0; border: 0; background: transparent; color: var(--text); align-items: center; justify-content: center; }
+.agent-console:not([open]) { display: none; }
+.agent-console::backdrop { background: #0006; }
+.agent-console .agent-console-card { box-sizing: border-box; max-height: calc(100dvh - 32px); background: var(--panel); border: 1px solid var(--border); padding: 14px; }
+.agent-console header, .agent-console-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.agent-console input:not([type="checkbox"]), .agent-console textarea { box-sizing: border-box; min-width: 0; max-width: 100%; padding: 6px 8px; color: inherit; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; font: inherit; }
+.agent-console input[type="number"] { width: 90px; }
+#agent-workspace-path { flex: 1; }
+.agent-console textarea { display: block; width: 100%; margin-top: 4px; resize: vertical; }
+.agent-console [role="tabpanel"]:not([hidden]) { display: grid; gap: 8px; }
+.agent-console #agent-options-status { color: var(--text-muted); margin: 4px 0 8px; font-size: 12px; }
+.agent-console #agent-options-logs { margin: 0; max-height: 150px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.agent-console .agent-tabs { display: flex; gap: 4px; margin-bottom: 12px; border-bottom: 1px solid var(--border); }
+.agent-console button { color: inherit; background: transparent; border: 0; cursor: pointer; }
+.agent-console .agent-tabs button { flex: 1; min-height: 34px; padding: 4px; white-space: nowrap; border-bottom: 2px solid transparent; }
+.agent-console .agent-tabs button[aria-selected="true"] { border-color: var(--accent); }
+.agent-console .agent-console-icon { display: inline-grid; place-items: center; flex: none; width: 28px; height: 30px; border-radius: 6px; }
+.agent-console .agent-console-icon:hover { background: #8882; }
 .auto-retry-group button, .auto-retry-dialog button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 30px; border: 0; background: transparent; color: inherit; padding: 6px 9px; cursor: pointer; }
 .auto-retry-group button + button { border-left: 1px solid var(--border); }
 .auto-retry-group button:hover, .auto-retry-dialog button:hover { background: #8882; }

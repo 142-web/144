@@ -15,7 +15,30 @@
     BUSY: '工作区操作进行中', PENDING_CONFIRMATION: '待确认；代理仅只读',
     PROXY_REJECTED: '代理拒绝请求', PROXY_UNAVAILABLE: '无法连接只读代理', STALE_CONTEXT: '工具上下文已变更', OK: '操作成功'
   });
-  var maxSteps = 12;
+  var defaultConfig = Object.freeze({
+    askPrompt: '只读侦察：检查相关代码与文档，给出证据、风险和建议，不修改文件。',
+    codePrompt: '编码施工：先定位相关代码，再说明最小变更和验证方式。仅使用已授权工具，不声称完成未执行的修改。',
+    maxSteps: 12, maxConsecutiveErrors: 3, maxReadLines: 250, preventDuplicates: true
+  });
+  function boundedInt(value, min, max, fallback) {
+    return Number.isSafeInteger(value) ? Math.max(min, Math.min(max, value)) : fallback;
+  }
+  function normalizeConfig(value) {
+    var data = value && typeof value === 'object' ? value : {};
+    return {
+      askPrompt: typeof data.askPrompt === 'string' ? data.askPrompt : defaultConfig.askPrompt,
+      codePrompt: typeof data.codePrompt === 'string' ? data.codePrompt : defaultConfig.codePrompt,
+      maxSteps: boundedInt(data.maxSteps, 1, 50, defaultConfig.maxSteps),
+      maxConsecutiveErrors: boundedInt(data.maxConsecutiveErrors, 1, 10, defaultConfig.maxConsecutiveErrors),
+      maxReadLines: boundedInt(data.maxReadLines, 0, Number.MAX_SAFE_INTEGER, defaultConfig.maxReadLines),
+      preventDuplicates: data.preventDuplicates !== false
+    };
+  }
+  var runtime = normalizeConfig(host.loadAgentConfig());
+  function getRuntimeConfig() { return Object.assign({}, runtime); }
+  async function buildModeSystemInjection() {
+    return mode === 'Ask' ? runtime.askPrompt.trim() : mode === 'Code' ? runtime.codePrompt.trim() : '';
+  }
   var readTools = Object.freeze(['list_files', 'read_file', 'search_files']);
   function getToolsSchema() {
     function definition(name, description, parameter, schema, required) {
@@ -37,12 +60,13 @@
   var runs = new WeakMap();
   var logs = [];
   var active = null;
-  var capsule, modeButton, menu, configuring;
+  var capsule, modeButton, menu, menuOwner, configuring;
   var icons = {
     Normal: 'M12 4v3M9 4h3M5 8h14v12H5zM2 12v4m20-4v4M9 13h.01M15 13h.01M9 17h6',
     Ask: 'M21 21l-5-5M18 11a7 7 0 1 1-14 0 7 7 0 0 1 14 0z',
     Code: 'M13 2L4 14h7l-1 8 10-12h-7l1-8z',
-    menu: 'M5 12h.01M12 12h.01M19 12h.01',
+    menu: 'M10 3h4l.6 2.5 2 .9 2.3-1.2 2.8 2.8-1.2 2.3.9 2 2.6.7v4l-2.6.6-.9 2 1.2 2.3-2.8 2.8-2.3-1.2-2 .9L14 27h-4l-.6-2.6-2-.9-2.3 1.2-2.8-2.8 1.2-2.3-.9-2L0 17v-4l2.6-.7.9-2-1.2-2.3 2.8-2.8 2.3 1.2 2-.9zM15 15a3 3 0 1 0-6 0 3 3 0 0 0 6 0z',
+    lock: 'M6 11h12v10H6zM8 11V7a4 4 0 0 1 8 0v4m-4 4v2',
     config: 'M3 7h7l2 2h9v11H3zM12 12v5m-2.5-2.5h5',
     reset: 'M3 12a9 9 0 1 1 3 7M3 5v7h7',
     log: 'M5 3h14v18H5zM8 8h8M8 12h8M8 16h5',
@@ -50,16 +74,20 @@
   };
 
   function owner() { return host.getActiveSubChatForAgent(); }
-  function record(event, tool, code) {
-    var config = settings.get(owner());
+  var logOwners = new WeakMap();
+  function record(event, tool, code, sub) {
+    sub = sub === undefined ? owner() : sub;
+    var config = settings.get(sub);
     var entry = Object.freeze({ time: new Date().toLocaleTimeString('zh-CN'), event: event, mode: mode,
       tool: tool || '', code: code || '', workspaceReady: !!(config && config.workspacePath) });
     logs.push(entry);
+    logOwners.set(entry, sub);
     if (logs.length > 100) logs.shift();
+    if (menu && menu.open) renderLogs();
     if (event === '模式') console.info('[MyChat Agent]', entry);
   }
-  function result(code, tool, status) {
-    record('工具', tool, code);
+  function result(code, tool, status, sub) {
+    record('工具', tool, code, sub);
     var response = { ok: false, code: code, message: messages[code] };
     if (status) response.status = status;
     if (code === 'PENDING_CONFIRMATION') response.pendingConfirmation = true;
@@ -110,12 +138,16 @@
     if (!config || !config.workspacePath) return result('WORKSPACE_NOT_READY', tool);
     if (window.location.origin !== desktopOrigin) return result('DESKTOP_ONLY', tool);
     if (!config.auth) return result('AUTH_REQUIRED', tool);
-    var run = runs.get(sub);
-    if (!run) { run = new Set(); runs.set(sub, run); }
-    if (run.has(operation.key)) return result('DUPLICATE', tool);
-    if (run.size >= maxSteps) return result('STEP_LIMIT', tool);
+    var configForRun = context && context.runtime || runtime;
+    var runKey = context || sub;
+    var run = runs.get(runKey);
+    if (!run) { run = { count: 0, seen: new Set() }; runs.set(runKey, run); }
+    if (configForRun.preventDuplicates && run.seen.has(operation.key)) return result('DUPLICATE', tool);
+    if (run.count >= configForRun.maxSteps) return result('STEP_LIMIT', tool);
     if (active) return result('BUSY', tool);
-    run.add(operation.key);
+    run.count++;
+    run.seen.add(operation.key);
+    if (tool === 'read_file') operation.args.maxLines = configForRun.maxReadLines;
     // 现有代理没有写协议：只报告待确认，不登记执行回调，不发请求。
     if (writes) return result('PENDING_CONFIRMATION', tool);
 
@@ -133,15 +165,15 @@
       });
       if (!response.ok) {
         checkActiveContext();
-        return result(request.invalidated ? 'STALE_CONTEXT' : 'PROXY_REJECTED', tool, response.status);
+        return result(request.invalidated ? 'STALE_CONTEXT' : 'PROXY_REJECTED', tool, response.status, sub);
       }
       var data = await response.json();
       checkActiveContext();
-      if (request.invalidated) return result('STALE_CONTEXT', tool);
-      record('工具', tool, 'OK');
+      if (request.invalidated) return result('STALE_CONTEXT', tool, 0, sub);
+      record('工具', tool, 'OK', sub);
       return { ok: true, data: data };
     } catch (_) {
-      return result(request.invalidated ? 'STALE_CONTEXT' : 'PROXY_UNAVAILABLE', tool);
+      return result(request.invalidated ? 'STALE_CONTEXT' : 'PROXY_UNAVAILABLE', tool, 0, sub);
     } finally {
       window.clearTimeout(timer);
       if (context) context.signal.removeEventListener('abort', cancel);
@@ -155,7 +187,7 @@
   }
 
   function svg(name) {
-    return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' + icons[name] + '"></path></svg>';
+    return '<svg width="16" height="16" viewBox="' + (name === 'menu' ? '-2 1 28 28' : '0 0 24 24') + '" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' + icons[name] + '"></path></svg>';
   }
   function button(name, label, className) {
     var node = document.createElement('button');
@@ -173,75 +205,143 @@
     modeButton.setAttribute('aria-label', label);
     modeButton.innerHTML = svg(mode) + '<span>' + modeLabels[mode] + '</span>';
   }
-  async function configure(reset) {
-    var sub = owner();
-    if (configuring) return;
-    if (!sub) return host.showToast('未加载子对话');
-    if (reset) {
-      settings.delete(sub);
-      checkActiveContext();
-      record('重置');
-      host.showToast('已重置工作区');
-      return;
-    }
+  function renderLogs() {
+    var lines = logs.filter(function (entry) { return logOwners.get(entry) === menuOwner; })
+      .slice(-20).reverse().map(function (entry) {
+        return [entry.time, entry.event, entry.mode, entry.tool, messages[entry.code]].filter(Boolean).join(' · ');
+      });
+    menu.querySelector('#agent-options-logs').textContent = lines.join('\n') || '暂无日志';
+  }
+  function syncWorkspace() {
+    var config = settings.get(menuOwner);
+    menu.querySelector('#agent-workspace-path').value = config ? config.workspacePath : '';
+  }
+  async function configure() {
+    var sub = menuOwner;
+    if (configuring || !sub || sub !== owner()) return;
     if (window.location.origin !== desktopOrigin) return host.showToast(messages.DESKTOP_ONLY);
+    var workspacePath = menu.querySelector('#agent-workspace-path').value.trim();
+    if (workspacePath.length > 2048 || !/^(?:[a-z]:[\\/][^\\/]|\/[^/])/i.test(workspacePath) || /[\x00-\x1f]/.test(workspacePath)) {
+      return host.showToast('请输入绝对目录');
+    }
     configuring = true;
     try {
       var config = settings.get(sub);
-      var raw = await window.showAppPrompt('输入代理授权目录', config ? config.workspacePath : '', { title: '工作区路径' });
-      if (raw === null || owner() !== sub) return;
-      var workspacePath = raw.trim();
-      if (workspacePath.length > 2048 || !/^(?:[a-z]:[\\/][^\\/]|\/[^/])/i.test(workspacePath) || /[\x00-\x1f]/.test(workspacePath)) {
-        return host.showToast('请输入绝对目录');
+      var auth = config && config.workspacePath === workspacePath ? config.auth : null;
+      if (!auth) {
+        auth = await window.showAppPrompt('输入代理启动凭据', '', { title: '启动鉴权', inputType: 'password' });
+        if (auth === null || owner() !== sub || !menu.open) return;
+        if (!/^[A-Za-z0-9_-]{32,128}$/.test(auth)) return host.showToast('凭据格式无效');
       }
-      var auth = await window.showAppPrompt('输入代理启动凭据', '', { title: '工作区凭据', inputType: 'password' });
-      if (auth === null || owner() !== sub) return;
-      if (!/^[A-Za-z0-9_-]{32,128}$/.test(auth)) return host.showToast('凭据格式无效');
       settings.set(sub, { workspacePath: workspacePath, auth: auth });
       checkActiveContext();
       record('配置');
       host.showToast('配置已载入');
     } finally { configuring = false; }
   }
+  function saveField(input, key) {
+    var next = getRuntimeConfig();
+    next[key] = input.type === 'checkbox' ? input.checked : input.type === 'number' ? input.valueAsNumber : input.value;
+    next = normalizeConfig(next);
+    if (host.saveAgentConfig(next)) runtime = next;
+    else host.showToast('设置保存失败');
+    if (input.type === 'checkbox') input.checked = runtime[key];
+    else input.value = runtime[key];
+  }
+  function selectTab(index, focus) {
+    var tabs = menu.querySelectorAll('[role="tab"]');
+    tabs.forEach(function (tab, i) {
+      tab.setAttribute('aria-selected', String(index === i));
+      tab.tabIndex = index === i ? 0 : -1;
+      document.getElementById(tab.getAttribute('aria-controls')).hidden = index !== i;
+    });
+    if (focus) tabs[index].focus();
+  }
+  async function updateProxyStatus() {
+    var status = menu.querySelector('#agent-options-status');
+    if (window.location.origin !== desktopOrigin) { status.textContent = '仅桌面端连接代理'; return; }
+    status.textContent = '正在检查代理';
+    var controller = new AbortController();
+    var cancel = function () { controller.abort(); };
+    var timer = window.setTimeout(cancel, 2500);
+    menu.addEventListener('close', cancel, { once: true });
+    try {
+      var response = await window.fetch('http://127.0.0.1:19528/health', {
+        mode: 'cors', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: controller.signal
+      });
+      if (!response.ok || (await response.json()).status !== 'ok') throw new Error();
+      if (!controller.signal.aborted && menu.open) status.textContent = '本地代理在线';
+    } catch (_) {
+      if (menu.open && status.textContent === '正在检查代理') status.textContent = '本地代理离线';
+    } finally {
+      window.clearTimeout(timer);
+      menu.removeEventListener('close', cancel);
+    }
+  }
   function openMenu() {
     if (!menu) {
       menu = document.createElement('dialog');
-      menu.className = 'app-dialog-overlay';
-      menu.hidden = true;
+      menu.className = 'modal modal-overlay agent-console';
       menu.setAttribute('aria-labelledby', 'agent-options-title');
-      var card = document.createElement('div');
-      card.className = 'app-dialog-card modal-card';
-      var title = document.createElement('h2');
-      title.id = 'agent-options-title'; title.textContent = 'Agent 设置';
-      var status = document.createElement('p');
-      status.id = 'agent-options-status';
-      var actions = document.createElement('div');
-      actions.className = 'app-dialog-actions';
-      [['config', '配置工作区', function () { return configure(false); }],
-       ['reset', '重置路径', async function () {
-         var sub = owner();
-         if (sub && await window.showAppConfirm('清除路径和凭据？', { title: '重置路径' }) && owner() === sub) await configure(true);
-       }],
-       ['log', '运行日志', function () {
-         var lines = logs.slice(-20).reverse().map(function (entry) {
-           return [entry.time, entry.event, entry.mode, entry.tool, messages[entry.code]].filter(Boolean).join(' · ');
-         });
-         return window.showAppAlert(lines.join('\n') || '暂无日志', { title: '运行日志' });
-       }], ['close', '关闭']].forEach(function (item) {
-        var node = button(item[0], item[1], 'app-dialog-button');
-        node.addEventListener('click', function () { menu.close(); if (item[2]) item[2](); });
-        actions.appendChild(node);
+      menu.innerHTML = '<div class="modal-card agent-console-card">' +
+        '<header><h2 class="modal-title" id="agent-options-title">Agent 控制台</h2></header>' +
+        '<div id="agent-options-status" role="status"></div>' +
+        '<div class="agent-tabs" role="tablist" aria-label="控制台分类">' +
+        ['工作区与日志', '提示词与技能', '运行规则'].map(function (label, i) {
+          return '<button type="button" role="tab" id="agent-tab-' + i + '" aria-controls="agent-panel-' + i + '">' + label + '</button>';
+        }).join('') + '</div>' +
+        '<section id="agent-panel-0" role="tabpanel" aria-labelledby="agent-tab-0"><label for="agent-workspace-path">工作区路径</label>' +
+        '<div class="agent-console-row" id="agent-workspace-actions"><input id="agent-workspace-path" type="text" maxlength="2048" autocomplete="off" spellcheck="false"></div>' +
+        '<div>运行日志</div><pre id="agent-options-logs"></pre></section>' +
+        '<section id="agent-panel-1" role="tabpanel" aria-labelledby="agent-tab-1" hidden>' +
+        '<label>Ask 模式提示词<textarea rows="4" data-agent-field="askPrompt"></textarea></label>' +
+        '<label>Code 模式提示词<textarea rows="4" data-agent-field="codePrompt"></textarea></label></section>' +
+        '<section id="agent-panel-2" role="tabpanel" aria-labelledby="agent-tab-2" hidden>' +
+        '<label class="agent-console-row">单轮工具步数<input type="number" min="1" max="50" step="1" data-agent-field="maxSteps"></label>' +
+        '<label class="agent-console-row">连续报错阈值<input type="number" min="1" max="10" step="1" data-agent-field="maxConsecutiveErrors"></label>' +
+        '<label class="agent-console-row">读取行数（0 不限）<input type="number" min="0" step="1" data-agent-field="maxReadLines"></label>' +
+        '<div class="agent-console-row">禁止重复调用<label class="ui-switch ui-switch-sm"><input type="checkbox" aria-label="禁止重复调用" data-agent-field="preventDuplicates"><span class="ui-switch-track"></span></label></div></section></div>';
+      var close = button('close', '关闭', 'agent-console-icon');
+      close.onclick = function () { menu.close(); };
+      menu.querySelector('header').appendChild(close);
+      var apply = button('lock', '应用授权路径', 'agent-console-icon');
+      apply.onclick = configure;
+      var reset = button('reset', '重置路径', 'agent-console-icon');
+      reset.onclick = async function () {
+        var sub = menuOwner;
+        if (!sub || !await window.showAppConfirm('清除当前工作区？', { title: '重置路径' }) || !menu.open || menuOwner !== sub || owner() !== sub) return;
+        settings.delete(sub);
+        checkActiveContext();
+        syncWorkspace();
+        record('重置');
+      };
+      menu.querySelector('#agent-workspace-actions').append(apply, reset);
+      menu.querySelectorAll('[data-agent-field]').forEach(function (input) {
+        input.onchange = function () { saveField(input, input.dataset.agentField); };
       });
-      card.append(title, status, actions);
-      menu.appendChild(card);
+      menu.querySelectorAll('[role="tab"]').forEach(function (tab, i) {
+        tab.onclick = function () { selectTab(i, false); };
+        tab.onkeydown = function (event) {
+          var next = { ArrowLeft: (i + 2) % 3, ArrowRight: (i + 1) % 3, Home: 0, End: 2 }[event.key];
+          if (next !== undefined) { event.preventDefault(); selectTab(next, true); }
+        };
+      });
       document.body.appendChild(menu);
-      menu.addEventListener('close', function () { if (!menu.open) menu.hidden = true; });
+      menu.addEventListener('close', function () { if (!menu.open) menu.classList.remove('show'); });
       menu.addEventListener('click', function (event) { if (event.target === menu) menu.close(); });
     }
     if (menu.open) return;
-    menu.querySelector('#agent-options-status').textContent = settings.has(owner()) ? '工作区已配置' : '工作区未配置';
-    menu.hidden = false;
+    menuOwner = owner();
+    syncWorkspace();
+    renderLogs();
+    menu.querySelectorAll('[data-agent-field]').forEach(function (input) {
+      if (input.type === 'checkbox') input.checked = runtime[input.dataset.agentField];
+      else input.value = runtime[input.dataset.agentField];
+    });
+    selectTab(0, false);
+    menu.classList.add('show');
     menu.showModal();
+    updateProxyStatus();
   }
 
   function mount() {
@@ -257,7 +357,8 @@
     capsule.className = 'agent-mode-capsule';
     capsule.dataset.toolbarItem = 'agent-mode';
     modeButton = button('Normal', 'Agent：普通', 'agent-mode-switch');
-    var more = button('menu', 'Agent 设置');
+    modeButton.id = 'agent-mode-toggle';
+    var more = button('menu', 'Agent 控制台');
     modeButton.addEventListener('click', function () {
       mode = modes[(modes.indexOf(mode) + 1) % modes.length];
       checkActiveContext();
@@ -277,9 +378,14 @@
     host.initToolbarSorting();
   }
   window.MyChatAgent = Object.freeze({ executeTool: executeTool, execute: execute, getToolsSchema: getToolsSchema,
-    maxSteps: maxSteps, getMode: function () { return mode; }, getLogs: function () { return logs.slice(); } });
-  window.addEventListener('mychat-context-changed', checkActiveContext);
-  window.addEventListener('mychat-session-selected', checkActiveContext);
+    get maxSteps() { return runtime.maxSteps; }, getRuntimeConfig: getRuntimeConfig, buildModeSystemInjection: buildModeSystemInjection,
+    getMode: function () { return mode; }, getLogs: function () { return logs.slice(); } });
+  function onContextChanged() {
+    checkActiveContext();
+    if (menu && menu.open && menuOwner !== owner()) menu.close();
+  }
+  window.addEventListener('mychat-context-changed', onContextChanged);
+  window.addEventListener('mychat-session-selected', onContextChanged);
   // 自动重试先挂载输入上方轨道；若脚本被延后加载则再尝试一次。
   mount();
   if (!capsule) window.addEventListener('DOMContentLoaded', mount, { once: true });

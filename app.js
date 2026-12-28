@@ -29,7 +29,7 @@
   var PROVIDERS_KEY = 'mychat_providers';    // 多渠道数组（新版）
   var ACTIVE_TARGET_KEY = 'mychat_active_target'; // 当前选中的 { providerId, modelId }
   var SESSIONS_KEY = 'mychat_sessions';      // 全部会话（数组）
-  var STATE_STORAGE = { conferences: 'mychat_conferences' }; // 会议记录集中登记
+  var STATE_STORAGE = { conferences: 'mychat_conferences', agentConfig: 'mychat_agent_config' }; // Agent 偏好仅本机
   var CURRENT_ID_KEY = 'mychat_current_id';  // 当前选中会话的 id
   var LAST_MODIFIED_KEY = 'mychat_last_modified'; // 全局最后修改时间戳（毫秒）
   var LAST_SYNCED_CLOUD_STAMP_KEY = 'mychat_last_synced_cloud_stamp'; // 本设备云端一致性基准，不云同步
@@ -1314,6 +1314,20 @@
       return session && Array.isArray(session.subChats) ? session.subChats.find(function (sub) {
         return sub.id === session.activeSubChatId;
       }) || null : null;
+    },
+    loadAgentConfig: function () {
+      try { return JSON.parse(localStorage.getItem(STATE_STORAGE.agentConfig)); }
+      catch (_) { return null; }
+    },
+    saveAgentConfig: function (config) {
+      try {
+        localStorage.setItem(STATE_STORAGE.agentConfig, JSON.stringify({
+          askPrompt: config.askPrompt, codePrompt: config.codePrompt, maxSteps: config.maxSteps,
+          maxConsecutiveErrors: config.maxConsecutiveErrors, maxReadLines: config.maxReadLines,
+          preventDuplicates: config.preventDuplicates
+        }));
+        return true;
+      } catch (_) { return false; }
     },
     initToolbarSorting: initToolbarSorting,
     // 全局轻提示（模块内统一使用）
@@ -10426,7 +10440,7 @@
         role: 'system',
         content: replaceMacros(mergedSystemPrompt, session)
       };
-      if (memoryV4Injection) mainSystemMessage._v4MainSystem = true;
+      if (memoryV4Injection || memoryOptions && memoryOptions.modeSystemText) mainSystemMessage._v4MainSystem = true;
       requestMessages.unshift(mainSystemMessage);
     }
 
@@ -10524,14 +10538,26 @@
       requestMessages.push({ role: 'system', content: '[系统传输协议例外条款] 请严格遵守前文所有预设、格式、标签及停止规则，切勿省略或破坏任何预设要求的末尾内容。仅作为系统底层传输完整性校验的唯一例外：当你按照预设要求彻底完成全部输出并准备结束本次回复时，请在整条回复的最末尾（所有预设标签与正文之后）额外附带一个结束标记 <mychat_end/>，随后立即停止输出。' });
     }
 
+    var modeSystemText = memoryOptions && memoryOptions.modeSystemText;
+    var v4MainIndex = -1;
+    if ((memoryV4Injection || modeSystemText) && mainSystemMessage) {
+      v4MainIndex = requestMessages.findIndex(function (msg) {
+        return msg === mainSystemMessage || msg._v4MainSystem === true ||
+          (msg.role === 'system' && msg.content === mainSystemMessage.content);
+      });
+    }
+    if (modeSystemText) {
+      if (v4MainIndex < 0) {
+        requestMessages.unshift({ role: 'system', content: modeSystemText });
+        v4MainIndex = 0;
+      } else {
+        var primarySystem = requestMessages[v4MainIndex];
+        requestMessages[v4MainIndex] = Object.assign({}, primarySystem, { content: primarySystem.content + '\n\n' + modeSystemText });
+      }
+    }
     // 仅 4.0 在全部位置型扩展完成后恢复精准位置，避免外部深度注入打散缓存前缀。
     if (memoryV4Injection) {
       // 独立记忆块不进入旧宏 / 正则 / 世界书管道，只在此处注入一次。
-      var v4MainIndex = mainSystemMessage ? requestMessages.findIndex(function (msg) {
-        return msg === mainSystemMessage || msg._v4MainSystem === true ||
-          (msg.role === 'system' && msg.content === mainSystemMessage.content);
-      }) : -1;
-      requestMessages.forEach(function (msg) { delete msg._v4MainSystem; });
       requestMessages.splice(v4MainIndex < 0 ? 0 : v4MainIndex + 1, 0, {role:'system', content:memoryV4Injection.frontSystemText});
       if (memoryV4Injection.depth1Text) {
         var depth1Index = -1;
@@ -10539,7 +10565,8 @@
         requestMessages.splice(depth1Index < 0 ? requestMessages.length : depth1Index, 0, {role:'system', content:memoryV4Injection.depth1Text});
       }
     }
-    return {apiMessages:requestMessages, history:includedHistory, memoryV4:memoryV4Injection && memoryV4Injection.metadata, systemPromptChars:mergedSystemPrompt.length, prefillPrefix:prefillPrefix, triggeredEntryNames:triggeredEntryNames, triggeredEntries:triggeredEntryDetails, injectedEntries:ctxResult && ctxResult.injectedEntries || []};
+    if (memoryV4Injection || modeSystemText) requestMessages.forEach(function (msg) { delete msg._v4MainSystem; });
+    return {apiMessages:requestMessages, history:includedHistory, memoryV4:memoryV4Injection && memoryV4Injection.metadata, systemPromptChars:mergedSystemPrompt.length + (modeSystemText ? modeSystemText.length : 0), prefillPrefix:prefillPrefix, triggeredEntryNames:triggeredEntryNames, triggeredEntries:triggeredEntryDetails, injectedEntries:ctxResult && ctxResult.injectedEntries || []};
   }
 
   function isDefaultSubChatTitle(t) {
@@ -10841,17 +10868,19 @@
 
     // 精确读取冻结目标子对话，后台生成不跟随界面切换。
     var targetSubChat = (session.subChats || []).find(function (sub) { return sub.id === targetSubChatId; });
-    // 原生协议适配器尚不转换工具消息；普通对话仍沿用其原有路径。
-    var agent = activeProvider.apiType === 'anthropic' || activeProvider.apiType === 'gemini' ? null : window.MyChatAgent;
+    // 原生协议只接收模式提示词，不宣告尚未适配的工具消息。
+    var agent = window.MyChatAgent;
     var agentMode = agent && agent.getMode();
     var agentContext = agentMode && agentMode.toLowerCase() !== 'normal' && targetSubChat &&
       window.MyChat.getActiveSubChatForAgent() === targetSubChat
-      ? { owner: targetSubChat, mode: agentMode, signal: task.controller.signal } : null;
-    var agentStepLimit = agent && Number.isSafeInteger(agent.maxSteps) && agent.maxSteps > 0 ? agent.maxSteps : 12;
+      ? { owner: targetSubChat, mode: agentMode, signal: task.controller.signal, runtime: agent.getRuntimeConfig() } : null;
+    var agentToolProtocol = activeProvider.apiType !== 'anthropic' && activeProvider.apiType !== 'gemini';
+    var agentStepLimit = agentContext ? agentContext.runtime.maxSteps : 12;
+    var agentErrorLimit = agentContext ? agentContext.runtime.maxConsecutiveErrors : 3;
     var agentStepCount = 0, consecutiveToolErrors = 0, agentForceSummary = false;
     var agentMessages = [], toolTraceRecords = [];
     var canUseAgent = function () {
-      return !!agentContext && window.MyChat.getActiveSubChatForAgent() === targetSubChat && agent.getMode() === agentMode;
+      return agentToolProtocol && !!agentContext && window.MyChat.getActiveSubChatForAgent() === targetSubChat && agent.getMode() === agentMode;
     };
     var params = getSessionParams(session, targetSubChat);
     // 安全阀只受全局设置控制，新老子对话均忽略历史副本中的次数。
@@ -10913,9 +10942,16 @@
         .replace(/<chat_title>[\s\S]*$/, '')
         .replace(/<(?:c|ch|cha|chat|chat_|chat_t|chat_ti|chat_tit|chat_titl|chat_title)?$/, '');
     };
+    var modeSystemText = '';
+    if (agentContext && window.MyChat.getActiveSubChatForAgent() === targetSubChat && agent.getMode() === agentMode) {
+      modeSystemText = await agent.buildModeSystemInjection();
+      if (task.controller.signal.aborted) return;
+      if (getSession(session.id) !== targetSession || getSubChatMessages(targetSession, targetSubChatId) !== targetMessages) return;
+      if (window.MyChat.getActiveSubChatForAgent() !== targetSubChat || agent.getMode() !== agentMode) modeSystemText = '';
+    }
     var v4RecallDepth = 0;
     var v4ExtraRecallIds = [];
-    var assembled = assembleRequestContext(session, targetMessages, params, cutoffUserIndex, summarizedFloorCursor, preparedPreset, retrievalTriggers, retrievalBookId, targetSubChatId, autoTitleTarget, {extraRecallIds:opts.extraRecallIds, forbidFurtherRecall:opts.forbidFurtherRecall});
+    var assembled = assembleRequestContext(session, targetMessages, params, cutoffUserIndex, summarizedFloorCursor, preparedPreset, retrievalTriggers, retrievalBookId, targetSubChatId, autoTitleTarget, {extraRecallIds:opts.extraRecallIds, forbidFurtherRecall:opts.forbidFurtherRecall, modeSystemText:modeSystemText});
     // 以冻结子对话实际注入结果为启用凭证，普通对话和旧模式绝不进入拦截器。
     var v4RecallEnabled = !!assembled.memoryV4 && !!window.MyChatMemorySummary &&
       window.MyChatMemorySummary.isV4Mode(assembled.memoryV4.memoryMode);
@@ -11501,7 +11537,7 @@
             var toolMessage = { role: 'tool', tool_call_id: tc.id, name: fnName, content: resultString };
             requestMessages.push(toolMessage);
             agentMessages.push(toolMessage);
-            if (consecutiveToolErrors >= 3) {
+            if (consecutiveToolErrors >= agentErrorLimit) {
               task.agentPaused = true;
               throw new Error('工具连续报错，已暂停');
             }
@@ -11542,7 +11578,7 @@
         // 排除本轮占位消息及后续楼层，绝不把哨兵回灌给主 AI。
         var v4History = targetMessages.slice(0, targetMessages.indexOf(assistantMsg));
         assembled = assembleRequestContext(session, v4History, params, cutoffUserIndex, summarizedFloorCursor, preparedPreset, retrievalTriggers, retrievalBookId, targetSubChatId, autoTitleTarget,
-          {extraRecallIds:v4ExtraRecallIds, forbidFurtherRecall:v4RecallDepth > 0});
+          {extraRecallIds:v4ExtraRecallIds, forbidFurtherRecall:v4RecallDepth > 0, modeSystemText:modeSystemText});
         requestMessages = assembled.apiMessages.concat(agentMessages);
         originalRequestMessages = requestMessages.slice();
         prefillPrefix = assembled.prefillPrefix;
