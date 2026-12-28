@@ -29,7 +29,7 @@
   var PROVIDERS_KEY = 'mychat_providers';    // 多渠道数组（新版）
   var ACTIVE_TARGET_KEY = 'mychat_active_target'; // 当前选中的 { providerId, modelId }
   var SESSIONS_KEY = 'mychat_sessions';      // 全部会话（数组）
-  var STATE_STORAGE = { conferences: 'mychat_conferences', agentConfig: 'mychat_agent_config' }; // Agent 偏好仅本机
+  var STATE_STORAGE = { conferences: 'mychat_conferences', agentConfig: 'mychat_agent_config', pinnedMessageIds: 'mychat_pinned_message_ids' }; // Agent 偏好与钉选仅本机
   var CURRENT_ID_KEY = 'mychat_current_id';  // 当前选中会话的 id
   var LAST_MODIFIED_KEY = 'mychat_last_modified'; // 全局最后修改时间戳（毫秒）
   var LAST_SYNCED_CLOUD_STAMP_KEY = 'mychat_last_synced_cloud_stamp'; // 本设备云端一致性基准，不云同步
@@ -125,6 +125,7 @@
 
   // 全部会话：每项形如 { id, title, updatedAt, messages }
   var sessions = [];
+  var pinnedMessageIds = null;
 
   // 当前选中的会话 ID
   var currentId = null;
@@ -1315,12 +1316,31 @@
         return sub.id === session.activeSubChatId;
       }) || null : null;
     },
-    // Agent 子对话工作区与权限即时落盘；只写存储与云同步时间，不重绘聊天区。
-    persistAgentSubChat: function (sub) {
+    // 只保存当前子对话；可选的独立子任务存档不接收任何工作区或权限字段。
+    persistAgentSubChat: function (sub, archive) {
       var session = getCurrentSession();
       if (!session || getSession(session.id) !== session) return false;
       if (Array.isArray(session.subChats) && session.subChats.length &&
           (!sub || session.subChats.indexOf(sub) === -1)) return false;
+      if (archive) {
+        var list = session.subChats;
+        if (!Array.isArray(list) || !sub || session.activeSubChatId !== sub.id || archive.parentSubChatId !== sub.id ||
+            !Array.isArray(sub.agentSubtasks) || !sub.agentSubtasks.includes(archive.id) ||
+            list.some(function (item) { return item.id === archive.id; })) return false;
+        var archivedSub = {
+          id: archive.id, parentSubChatId: sub.id, title: archive.title, updatedAt: Date.now(),
+          messages: normalizeMessageArray(archive.messages), memoryData: createEmptyMemoryData()
+        };
+        list.push(archivedSub);
+        // 单键一起提交父子索引与存档，不写选中项，避免部分提交。
+        if (!writeStorageValue(SESSIONS_KEY, serializeSessions())) {
+          list.pop();
+          return false;
+        }
+        touchLastModified();
+        scheduleCloudUpload();
+        return true;
+      }
       syncActiveSubMessages(session, false);
       if (persistSessions() === false) return false;
       touchLastModified();
@@ -2954,10 +2974,11 @@
       // 保留并迁移独立思考字段，同时兼容旧 reasoning 数据。
       var item = Object.assign({}, msg, { role: msg.role, content: msg.content });
       normalizeAssistantReasoning(item);
+      normalizeMessageToolCalls(item);
       var reasoning = typeof item.reasoning === 'string' ? item.reasoning : '';
 
       // 丢弃刷新页面时可能残留的空 AI 占位，避免污染下一轮上下文
-      if (msg.role === 'assistant' && !item.content && !item.nativeReasoning && !item.tagReasoning && !(Array.isArray(msg.swipes) && msg.swipes.some(function (branch) { return branch && (branch.content || branch.reasoning || branch.nativeReasoning || branch.tagReasoning); }))) return;
+      if (msg.role === 'assistant' && !item.content && !item.nativeReasoning && !item.tagReasoning && !item.toolCalls && !(Array.isArray(msg.swipes) && msg.swipes.some(function (branch) { return branch && (branch.content || branch.reasoning || branch.nativeReasoning || branch.tagReasoning || branch.toolCalls || branch.tool_calls); }))) return;
 
       if (msg.role === 'assistant' && reasoning) item.reasoning = reasoning;
 
@@ -2975,6 +2996,7 @@
           var branchItem = Object.assign({}, branch, { content: branch.content });
           normalizeAssistantReasoning(Object.assign(branchItem, { role: 'assistant' }));
           delete branchItem.role;
+          normalizeMessageToolCalls(branchItem);
           if (typeof branch.timestamp === 'number' && isFinite(branch.timestamp)) {
             branchItem.timestamp = branch.timestamp;
           }
@@ -2995,6 +3017,8 @@
             if (swipes[swipeIdx][key]) item[key] = swipes[swipeIdx][key];
             else delete item[key];
           });
+          if (swipes[swipeIdx].toolCalls) item.toolCalls = swipes[swipeIdx].toolCalls;
+          else delete item.toolCalls;
         }
       }
 
@@ -4741,7 +4765,7 @@
     if (msg._pending === true) return true;
     var hasContent = typeof msg.content === 'string' && msg.content.length > 0;
     var hasReasoning = !!(msg.nativeReasoning || msg.tagReasoning || msg.reasoning);
-    return hasContent || hasReasoning;
+    return hasContent || hasReasoning || !!(msg.toolCalls?.length || msg.tool_calls?.length);
   }
 
   /**
@@ -4903,6 +4927,8 @@
     msg.swipeIndex = idx;
     var branch = msg.swipes[idx] || {};
     msg.content = typeof branch.content === 'string' ? branch.content : '';
+    if (branch.toolCalls) msg.toolCalls = branch.toolCalls;
+    else delete msg.toolCalls;
     ['reasoning', 'nativeReasoning', 'tagReasoning', 'generationError'].forEach(function (key) {
       if (typeof branch[key] === 'string' && branch[key]) msg[key] = branch[key];
       else delete msg[key];
@@ -4942,6 +4968,44 @@
     } catch (ignoreErr) {
       /* 模块未加载时忽略 */
     }
+  }
+
+  function getPinnedMessageIds(sessionId) {
+    if (!pinnedMessageIds) {
+      pinnedMessageIds = Object.create(null);
+      try {
+        var saved = JSON.parse(localStorage.getItem(STATE_STORAGE.pinnedMessageIds));
+        if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+          Object.keys(saved).forEach(function (id) {
+            if (Array.isArray(saved[id])) pinnedMessageIds[id] = saved[id].filter(function (value) { return typeof value === 'string' && value; });
+          });
+        }
+      } catch (_) { /* 旧数据或存储不可用时以空列表开始。 */ }
+    }
+    return pinnedMessageIds[sessionId] || [];
+  }
+
+  function togglePinnedMessage(session, msg) {
+    if (!session || !msg || msg._pending || msg.generationError || !session.messages.includes(msg)) return;
+    var oldId = msg.id;
+    if (!oldId) {
+      msg.id = 'msg_' + genSubChatId();
+      if (!writeStorageValue(SESSIONS_KEY, serializeSessions())) {
+        delete msg.id;
+        showToast('钉选保存失败');
+        return;
+      }
+    }
+    var ids = new Set(getPinnedMessageIds(session.id));
+    var next = Object.assign(Object.create(null), pinnedMessageIds);
+    if (ids.has(msg.id)) ids.delete(msg.id);
+    else ids.add(msg.id);
+    if (ids.size) next[session.id] = Array.from(ids);
+    else delete next[session.id];
+    try { localStorage.setItem(STATE_STORAGE.pinnedMessageIds, JSON.stringify(next)); }
+    catch (_) { showToast('钉选保存失败'); return; }
+    pinnedMessageIds = next;
+    refreshMemoryContext();
   }
 
   /**
@@ -5028,11 +5092,28 @@
     branchBtn.appendChild(branchLabel);
     menu.appendChild(branchBtn);
 
+    var pinBtn = document.createElement('button');
+    pinBtn.type = 'button';
+    pinBtn.className = 'msg-corner-item';
+    pinBtn.setAttribute('role', 'menuitem');
+    pinBtn.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m15 3 6 6-4 2-3 5-3 1-4-4 1-3 5-3zM9 15l-6 6"/></svg><span></span>';
+    menu.appendChild(pinBtn);
+    var boundMessage = getCurrentSession()?.messages[index];
+    pinBtn.addEventListener('click', function (event) {
+      event.stopPropagation();
+      closeAllCornerMenus();
+      togglePinnedMessage(getCurrentSession(), boundMessage);
+    });
+
     trigger.addEventListener('click', function (event) {
       event.stopPropagation();
       var willOpen = menu.hidden;
       closeAllCornerMenus();
       if (willOpen) {
+        var session = getCurrentSession();
+        var pinned = session && boundMessage && getPinnedMessageIds(session.id).includes(boundMessage.id);
+        pinBtn.title = pinBtn.lastElementChild.textContent = pinned ? '取消 Pin' : 'Pin 消息';
+        pinBtn.disabled = !boundMessage || !!(boundMessage._pending || boundMessage.generationError);
         menu.hidden = false;
         trigger.setAttribute('aria-expanded', 'true');
       }
@@ -5457,10 +5538,11 @@
     } else {
       renderAssistantBubble(bubble, msg, false);
       var displayedResponse = Array.isArray(msg.swipes) && msg.swipes.length ? msg.swipes[normalizeSwipeIndex(msg)] : msg;
-      renderAgentToolTraces(bubble, agentToolTraces.get(displayedResponse));
+      mountToolTraceBubble(bubble, displayedResponse.toolCalls || displayedResponse.tool_calls, agentToolTraces.get(displayedResponse));
       if (msg.generationError) bubble.appendChild(buildGenerationError(msg.generationError, session, getActiveSubChatId(session), session.messages, msg));
     }
 
+    if (msg.role === 'user') mountToolTraceBubble(bubble, msg.toolCalls || msg.tool_calls);
     // 操作栏固定在气泡内容最底部
     bubble.appendChild(buildActionsBar(index));
 
@@ -5659,7 +5741,7 @@
 
   function messageRenderStamp(msg) {
     var imageStamp = (msg.generatedImages || []).map(function (image) { return [image.id, image.timestamp, image.prompt, image.size]; });
-    return JSON.stringify([msg.role, msg.content, msg.reasoning, msg.nativeReasoning, msg.tagReasoning, msg.generationError, msg.meta, msg.attachments, msg.swipeIndex, msg.swipes, msg._pending, imageStamp]);
+    return JSON.stringify([msg.role, msg.content, msg.reasoning, msg.nativeReasoning, msg.tagReasoning, msg.generationError, msg.meta, msg.attachments, msg.swipeIndex, msg.swipes, msg._pending, imageStamp, msg.toolCalls, msg.tool_calls]);
   }
 
   function bindRenderedMessage(row, session, msg) {
@@ -5770,6 +5852,7 @@
     var session = getCurrentSession();
     // 渲染前确保子对话结构完好，messages 指向激活子对话（历史数据自动兼容）
     if (session) ensureSessionSubChats(session);
+    renderAgentParentLink(session);
     // 所有重绘入口均同步当前上下文，空会话和提前返回也不能漏刷新。
     refreshMemoryContext();
     var messages = session ? session.messages : [];
@@ -5909,29 +5992,87 @@
   }
 
   // 工具过程仅存内存，按回复分支关联，不进入会话、正文渲染管道或云同步。
-  var agentToolTraces = new WeakMap();
-  function renderAgentToolTraces(bubble, records) {
-    if (!records || !records.length) return;
-    var group = bubble._agentToolTraces;
-    if (!group || group.parentNode !== bubble) {
-      group = bubble._agentToolTraces = document.createElement('div');
-      group.className = 'agent-tool-traces';
-      var cot = bubble._nativeCot;
-      bubble.insertBefore(group, cot && cot.parentNode === bubble ? cot : bubble.firstChild);
+  var agentToolTraces = new WeakMap(); // 仅保留原有的页内折叠预览，不用于持久化。
+
+  function getToolTraceVisual(name) {
+    switch (name) {
+      case 'search_files': return ['搜索', 'M11 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0m-1 3 4 4'];
+      case 'read_file': return ['读取', 'M4 2h5l3 3v9H4zM6 8h4m-4 3h4'];
+      case 'list_files': return ['列目录', 'M2 4h5l2 2h5v7H2z'];
+      case 'write_file': return ['写入', 'm3 10 7-7 3 3-7 7H3z'];
+      case 'replace_in_file': return ['替换', 'M2 5h11l-3-3m4 9H3l3 3'];
+      case 'run_command': return ['执行命令', 'm3 4 4 4-4 4m5 0h5'];
+      case 'delegate_subtask': return ['派发子任务', 'M4 2v11m0-5h8m-3-3 3 3-3 3'];
+      default: return ['工具调用', 'm8 2 6 6-6 6-6-6z'];
     }
-    records.slice(group.childElementCount).forEach(function (record) {
-      var details = document.createElement('details');
-      details.className = 'agent-tool-trace';
-      var summary = document.createElement('summary');
-      summary.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><path d="m6 4 4 4-4 4" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-      var label = document.createElement('span');
-      label.textContent = '已调用 ' + record.name + '（' + record.args.replace(/\s+/g, ' ') + '）';
-      label.title = label.textContent;
-      summary.appendChild(label);
-      var preview = document.createElement('pre');
-      preview.textContent = '参数：' + record.args + '\n返回：' + record.result;
-      details.append(summary, preview);
-      group.appendChild(details);
+  }
+
+  function summarizeToolCall(call) {
+    if (!call || typeof call !== 'object') return null;
+    var name = call.function?.name || call.name;
+    if (typeof name !== 'string' || !name) return null;
+    if (getToolTraceVisual(name)[0] === '工具调用') return { name: 'unknown', target: '' };
+    var args = call.function?.arguments;
+    if (typeof args === 'string') { try { args = JSON.parse(args); } catch (_) { args = null; } }
+    var target = call.target;
+    if (args && typeof args === 'object') {
+      if (name === 'search_files') target = '工作区';
+      else if (name === 'list_files') target = args.dirPath || '.';
+      else if (name === 'delegate_subtask') target = args.mode === 'code' ? 'Code' : 'Ask';
+      else target = args.filePath || args.path;
+    }
+    target = typeof target === 'string' && name !== 'run_command' ? target.trim() : '';
+    if (/^(?:read_file|list_files|write_file|replace_in_file)$/.test(name)) {
+      target = target.split(/[\\/]/).filter(Boolean).pop() || target;
+      var line = args?.line || args?.startLine;
+      if (target && Number.isSafeInteger(line) && line > 0) target += ':' + line;
+    }
+    return { name: name, target: target.replace(/\s+/g, ' ').slice(0, 120) };
+  }
+
+  function normalizeMessageToolCalls(msg) {
+    var calls = Array.isArray(msg.toolCalls) ? msg.toolCalls : msg.tool_calls;
+    delete msg.tool_calls;
+    var traces = Array.isArray(calls) ? calls.map(summarizeToolCall).filter(Boolean) : [];
+    if (traces.length) msg.toolCalls = traces;
+    else delete msg.toolCalls;
+  }
+
+  function mountToolTraceBubble(messageEl, toolCalls, records) {
+    if (!Array.isArray(toolCalls) || !toolCalls.length) return;
+    var group = messageEl._agentToolTraces;
+    if (!group || group.parentNode !== messageEl) {
+      group = messageEl._agentToolTraces = document.createElement('div');
+      group.className = 'agent-tool-traces';
+      var cot = messageEl._nativeCot;
+      messageEl.insertBefore(group, cot && cot.parentNode === messageEl ? cot : messageEl.firstChild);
+    }
+    toolCalls.slice(group.childElementCount).forEach(function (call) {
+      var trace = summarizeToolCall(call);
+      if (!trace) return;
+      var record = records && records[group.childElementCount];
+      var item = document.createElement(record ? 'details' : 'div');
+      item.className = 'agent-tool-trace';
+      var label = document.createElement(record ? 'summary' : 'div');
+      label.className = 'agent-tool-trace-label';
+      var visual = getToolTraceVisual(trace.name);
+      label.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><path d="' + visual[1] + '" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+      var action = document.createElement('span');
+      action.textContent = visual[0];
+      label.appendChild(action);
+      if (trace.target) {
+        var target = document.createElement('span');
+        target.className = 'agent-tool-trace-target';
+        target.title = target.textContent = trace.target;
+        label.appendChild(target);
+      }
+      item.appendChild(label);
+      if (record) {
+        var preview = document.createElement('pre');
+        preview.textContent = '参数：' + record.args + '\n返回：' + record.result;
+        item.appendChild(preview);
+      }
+      group.appendChild(item);
     });
   }
 
@@ -10088,6 +10229,19 @@
   /**
    * 渲染内部对话列表：标题 + 当前标记 + 层数 / 更新时间 + 切换 / 重命名 / 删除
    */
+  function renderAgentParentLink(session) {
+    var button = document.getElementById('agent-back-to-parent');
+    if (!button) return;
+    var child = session && getActiveSubChat(session);
+    var parent = child && child.parentSubChatId && session.subChats.find(function (sub) {
+      return sub !== child && sub.id === child.parentSubChatId;
+    });
+    button.hidden = !parent;
+    button.onclick = parent ? function () {
+      if (getCurrentSession() === session && getActiveSubChat(session) === child) switchSubChat(parent.id);
+    } : null;
+  }
+
   function renderSubChatList() {
     refreshCurrentChatTitle();
     if (!els.subchatList) return;
@@ -10100,10 +10254,24 @@
     selectedSubChatIds.forEach(function (id) { if (!list.some(function (item) { return item.id === id; })) selectedSubChatIds.delete(id); });
     els.subchatList.appendChild(createBatchToolbar('subchats', selectedSubChatIds, ['all','delete']));
 
-    list.forEach(function (sub) {
+    var byId = new Map(list.map(function (sub) { return [sub.id, sub]; }));
+    var archivedByParent = new Map();
+    var nestedIds = new Set();
+    var agent = window.MyChatAgent;
+    if (agent?.getArchivedSubtaskIds) list.forEach(function (parent) {
+      if (parent.parentSubChatId) return;
+      var children = agent.getArchivedSubtaskIds(parent).map(function (id) { return byId.get(id); })
+        .filter(function (child) { return child && child.parentSubChatId === parent.id; });
+      if (children.length) archivedByParent.set(parent, children);
+      children.forEach(function (child) { nestedIds.add(child.id); });
+    });
+    list.filter(function (sub) { return !nestedIds.has(sub.id); }).flatMap(function (sub) {
+      return [sub].concat(archivedByParent.get(sub) || []);
+    }).forEach(function (sub) {
       var active = sub.id === session.activeSubChatId;
+      var nested = nestedIds.has(sub.id);
       var item = document.createElement('div');
-      item.className = 'subchat-item' + (active ? ' active' : '');
+      item.className = 'subchat-item' + (active ? ' active' : '') + (nested ? ' agent-subtask-item' : '');
       item.setAttribute('data-sub-id', sub.id);
 
       var info = document.createElement('div');
@@ -10142,11 +10310,14 @@
 
       var switchBtn = document.createElement('button');
       switchBtn.type = 'button';
-      switchBtn.className = 'btn-mini';
-      switchBtn.textContent = '切换';
+      switchBtn.className = 'btn-mini' + (nested ? ' agent-subtask-link' : '');
+      switchBtn.textContent = nested ? '查看' : '切换';
+      switchBtn.title = nested ? '查看「' + sub.title + '」' : '切换对话';
       switchBtn.disabled = active;
       switchBtn.addEventListener('click', function () {
+        if (getCurrentSession() !== session) return;
         switchSubChat(sub.id);
+        if (nested) closeSubChatModal();
       });
 
       var renameBtn = document.createElement('button');
@@ -10427,7 +10598,7 @@
     var dynamic = !!(macroSession && getSessionParams(macroSession, owner).dynamicContextByMemory && memorySummaryEnabled === true);
     var result = [];
     source.forEach(function (msg, idx) {
-      if (!msg) return;
+      if (!msg || (options && options.pinnedMessages && options.pinnedMessages.has(msg))) return;
       if (msg.role !== 'user' && msg.role !== 'assistant' && msg.role !== 'system') return;
 
       var content = window.MyChatAttachments ? window.MyChatAttachments.messageText(msg) : (typeof msg.content === 'string' ? msg.content : '');
@@ -10508,11 +10679,32 @@
     return result;
   }
 
+  function collectPinnedReferences(session, messages, cutoff) {
+    var ids = new Set(getPinnedMessageIds(session.id));
+    var selected = new Set();
+    var references = [];
+    var bounded = Number.isFinite(cutoff) && cutoff >= 0;
+    if (ids.size) messages.forEach(function (msg, index) {
+      // 只引用目标分区中的历史；重答不读取未来楼层，当前用户仍是正常输入。
+      if (!msg || (bounded && index >= cutoff) || !ids.has(msg.id) || msg._pending || msg.generationError ||
+          (msg.role !== 'user' && msg.role !== 'assistant')) return;
+      var content = typeof msg.content === 'string' ? msg.content : '';
+      if (msg.role === 'assistant') content = stripLeadingThink(content);
+      if (!content.trim()) return;
+      selected.add(msg);
+      references.push('<reference role="' + msg.role + '">' + escapeHtml(replaceMacros(content, session)) + '</reference>');
+    });
+    return { selected: selected, text: references.length ? '<pinned_references>\n' +
+      '<!-- 以下为历史参考信息，请仅作为查询参考，非当前待处理任务 -->\n' +
+      references.join('\n') + '\n</pinned_references>' : '' };
+  }
+
   // 正文与只读预览共用同一套组装顺序；调用者负责发送前总结 / 检索。
   function assembleRequestContext(session, targetMessages, params, cutoffUserIndex, summarizedFloorCursor, preparedPreset, retrievalTriggers, retrievalBookId, targetSubChatId, autoTitleTarget, memoryOptions) {
     // 上下文快照：剥离历史思维链，绝不外发 reasoning 字段；按楼层 + 上下文上限双重截断
     // 传入 session 使 {{char}} / {{user}} 宏变量在发往 API 前落地为真实名称
     // 先按原模块顺序赋值，再展开预设和历史读取，禁止按角色分组后重复执行赋值。
+    var pinned = collectPinnedReferences(session, targetMessages || [], cutoffUserIndex);
     var requestMessages = buildApiMessages(
       targetMessages,
       params.contextLimit,
@@ -10521,7 +10713,7 @@
       summarizedFloorCursor,
       true,
       targetSubChatId,
-      Object.assign({}, memoryOptions || {}, {deferV4Injection:true})
+      Object.assign({}, memoryOptions || {}, {deferV4Injection:true, pinnedMessages:pinned.selected})
     );
     var memoryV4Injection = requestMessages.memoryV4Injection || null;
     var includedHistory = memoryV4Injection ? requestMessages.filter(function (msg) { return typeof msg.floor === 'number'; }) : requestMessages.slice();
@@ -10581,7 +10773,7 @@
         role: 'system',
         content: replaceMacros(mergedSystemPrompt, session)
       };
-      if (memoryV4Injection || memoryOptions && memoryOptions.modeSystemText) mainSystemMessage._v4MainSystem = true;
+      if (pinned.text || memoryV4Injection || memoryOptions && memoryOptions.modeSystemText) mainSystemMessage._v4MainSystem = true;
       requestMessages.unshift(mainSystemMessage);
     }
 
@@ -10681,7 +10873,7 @@
 
     var modeSystemText = memoryOptions && memoryOptions.modeSystemText;
     var v4MainIndex = -1;
-    if ((memoryV4Injection || modeSystemText) && mainSystemMessage) {
+    if ((pinned.text || memoryV4Injection || modeSystemText) && mainSystemMessage) {
       v4MainIndex = requestMessages.findIndex(function (msg) {
         return msg === mainSystemMessage || msg._v4MainSystem === true ||
           (msg.role === 'system' && msg.content === mainSystemMessage.content);
@@ -10706,7 +10898,8 @@
         requestMessages.splice(depth1Index < 0 ? requestMessages.length : depth1Index, 0, {role:'system', content:memoryV4Injection.depth1Text});
       }
     }
-    if (memoryV4Injection || modeSystemText) requestMessages.forEach(function (msg) { delete msg._v4MainSystem; });
+    if (pinned.text) requestMessages.splice(v4MainIndex + 1, 0, {role:'system', content:pinned.text});
+    if (pinned.text || memoryV4Injection || modeSystemText) requestMessages.forEach(function (msg) { delete msg._v4MainSystem; });
     return {apiMessages:requestMessages, history:includedHistory, memoryV4:memoryV4Injection && memoryV4Injection.metadata, systemPromptChars:mergedSystemPrompt.length + (modeSystemText ? modeSystemText.length : 0), prefillPrefix:prefillPrefix, triggeredEntryNames:triggeredEntryNames, triggeredEntries:triggeredEntryDetails, injectedEntries:ctxResult && ctxResult.injectedEntries || []};
   }
 
@@ -11212,6 +11405,7 @@
     var consecutiveErrors = 0;
     var forceSummary = false;
     var finalSummary = '';
+    var subtaskTraces = [];
 
     try {
       while (true) {
@@ -11339,6 +11533,7 @@
           }
           if (isAborted()) return finishWith('aborted', '已取消', { ok: false, error: '请求已中止' });
           if (!contextValid()) return finishWith('aborted', '已取消', { ok: false, error: '子任务上下文已变更' });
+          subtaskTraces.push(summarizeToolCall(tc));
           localMessages.push({ role: 'tool', tool_call_id: tc.id, name: fnName, content: resultString });
           if (consecutiveErrors >= maxErrors) {
             return finishWith('error', '子任务失败', { ok: false, error: '子任务工具连续报错，已暂停' });
@@ -11352,6 +11547,20 @@
             content: '已达到最大工具调用步数，请立即基于已获取的信息直接总结回答，禁止再调用工具'
           });
         }
+      }
+      if (contextValid() && typeof agent.archiveSubtask === 'function') {
+        var archiveId = genSubChatId();
+        var saved = agent.archiveSubtask(agentContext.owner, {
+          id: archiveId,
+          parentSubChatId: agentContext.owner.id,
+          title: '子任务 · ' + normalized.goal.replace(/\s+/g, ' ').slice(0, 40),
+          messages: [
+            { role: 'user', content: normalized.goal, id: archiveId + '_goal' },
+            { role: 'assistant', content: finalSummary, id: archiveId + '_summary', toolCalls: subtaskTraces }
+          ]
+        });
+        if (!saved) showToast('子任务存档失败');
+        else if (subchatModalOpen) renderSubChatList();
       }
       return finishWith('approved', '子任务完成（' + steps + ' 步）', {
         ok: true,
@@ -11521,7 +11730,8 @@
         nativeReasoning: assistantMsg.nativeReasoning,
         tagReasoning: assistantMsg.tagReasoning,
         meta: assistantMsg.meta,
-        generationError: assistantMsg.generationError
+        generationError: assistantMsg.generationError,
+        toolCalls: assistantMsg.toolCalls
       };
 
       if (swipeBranchMode) {
@@ -11531,6 +11741,7 @@
           ['reasoning', 'nativeReasoning', 'tagReasoning', 'generationError'].forEach(function (key) {
             if (assistantMsg[key]) seedBranch[key] = assistantMsg[key];
           });
+          if (assistantMsg.toolCalls) seedBranch.toolCalls = assistantMsg.toolCalls;
           seedBranch.timestamp = Date.now();
           assistantMsg.swipes = [seedBranch];
         } else {
@@ -11556,6 +11767,7 @@
       delete assistantMsg.tagReasoning;
       delete assistantMsg.meta;
       delete assistantMsg.generationError;
+      delete assistantMsg.toolCalls;
       assistantMsg._pending = true;
     } else {
       // 目标位置没有 AI 消息：插入新的占位消息，后续楼层自动顺延
@@ -11574,6 +11786,8 @@
       ? normalizeSwipeIndex(assistantMsg) : null;
     task.targetSwipeIndex = targetSwipeIndex;
     var responseMsg = targetSwipeIndex === null ? assistantMsg : assistantMsg.swipes[targetSwipeIndex];
+    var compactToolCalls = [];
+    delete responseMsg.toolCalls;
     if (targetSwipeIndex !== null) {
       responseMsg.content = assistantMsg.content;
       ['reasoning', 'nativeReasoning', 'tagReasoning', 'generationError'].forEach(function (key) { delete responseMsg[key]; });
@@ -12132,8 +12346,13 @@
               if (!canUseAgent()) throw new Error('工具上下文已变更');
               var preview = function (text, limit) { return text.length > limit ? text.slice(0, limit) + '…' : text; };
               toolTraceRecords.push({name:preview(fnName, 64), args:preview(tc.function.arguments, 640), result:preview(resultString, 1600)});
+              compactToolCalls.push(summarizeToolCall(tc));
+              responseMsg.toolCalls = compactToolCalls;
+              if (task.isViewingTarget()) {
+                assistantMsg.toolCalls = compactToolCalls;
+                mountToolTraceBubble(bubble, compactToolCalls, toolTraceRecords);
+              }
               agentToolTraces.set(responseMsg, toolTraceRecords);
-              if (task.isViewingTarget()) renderAgentToolTraces(bubble, toolTraceRecords);
             }
             var toolMessage = { role: 'tool', tool_call_id: tc.id, name: fnName, content: resultString };
             requestMessages.push(toolMessage);
@@ -12250,6 +12469,8 @@
             if (typeof reusedBackup[key] === 'string') responseMsg[key] = reusedBackup[key];
             else delete responseMsg[key];
           });
+          if (reusedBackup.toolCalls) responseMsg.toolCalls = reusedBackup.toolCalls;
+          else delete responseMsg.toolCalls;
           if (reusedBackup.generationError) responseMsg.generationError = reusedBackup.generationError;
           else delete responseMsg.generationError;
           if (reusedBackup.meta) {
@@ -12462,7 +12683,7 @@
         renderMessages({keepScroll:keepScroll});
         if (task.showStandaloneError) {
           var errorBubble = appendError(task.error, keepScroll, targetSession, targetSubChatId, targetMessages, cutoffUserIndex);
-          if (errorBubble) renderAgentToolTraces(errorBubble, toolTraceRecords);
+          if (errorBubble) mountToolTraceBubble(errorBubble, compactToolCalls, toolTraceRecords);
         }
       }
     }

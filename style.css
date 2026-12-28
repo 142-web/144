@@ -241,6 +241,7 @@ body {
 
 /* === [ANCHOR: CSS_CONFERENCE_ROOM] 会议配置、独立时间线与接力输入区，复用公共弹窗和开关 === */
 .conference-stage[hidden], .conference-stage [hidden] { display: none !important; }
+.main-column.is-conference-view > #agent-back-to-parent,
 .main-column.is-conference-view > #chat-area,
 .main-column.is-conference-view > .composer,
 .main-column.is-conference-view #topbar-track > [data-toolbar-item="title"],
@@ -1262,11 +1263,11 @@ body {
 
 .agent-tool-traces { display: grid; gap: 4px; min-width: 0; max-width: 100%; margin-bottom: 6px; }
 .agent-tool-trace { min-width: 0; border: 1px solid var(--border); border-radius: 6px; color: var(--text-muted); font-size: 12px; }
-.agent-tool-trace > summary { display: flex; align-items: center; gap: 4px; padding: 3px 7px; cursor: pointer; list-style: none; }
-.agent-tool-trace > summary::-webkit-details-marker { display: none; }
-.agent-tool-trace > summary > svg { flex: none; }
-.agent-tool-trace[open] > summary > svg { transform: rotate(90deg); }
-.agent-tool-trace > summary > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-tool-trace-label { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 3px 7px; list-style: none; }
+summary.agent-tool-trace-label { cursor: pointer; }
+summary.agent-tool-trace-label::-webkit-details-marker { display: none; }
+.agent-tool-trace-label > svg { flex: none; }
+.agent-tool-trace-target { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border: 1px solid var(--border); border-radius: 999px; padding: 0 6px; }
 .agent-tool-trace > pre { max-height: 12em; overflow: auto; margin: 0; padding: 6px 8px; border-top: 1px solid var(--border); white-space: pre-wrap; overflow-wrap: anywhere; font-size: inherit; }
 .agent-approval-card { display: grid; gap: 6px; min-width: 0; max-width: 100%; margin: 0 0 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); color: var(--text); font-size: 12px; }
 .agent-approval-card[data-state="pending"] { border-color: #c57c2d88; }
@@ -5267,6 +5268,8 @@ body:not(.dark-mode) .plugin-dialogue-quote { color: #c2410c; }
 }
 
 /* === [ANCHOR: CSS_SUBCHAT_MANAGER] 内部对话（子对话 / 分支）管理弹窗 === */
+#agent-back-to-parent:not([hidden]) { display: inline-flex; align-items: center; gap: 4px; align-self: flex-start; margin: 6px 12px 0; }
+.subchat-item.agent-subtask-item { margin-inline-start: 14px; }
 .modal.subchat-modal {
   z-index: 58;
 }

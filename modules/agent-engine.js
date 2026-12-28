@@ -260,6 +260,26 @@
     }
     return { tool: toolName, label: label, summary: summary, detail: detail };
   }
+  function getArchivedSubtaskIds(sub) {
+    if (!sub || !Array.isArray(sub.agentSubtasks)) return [];
+    return Array.from(new Set(sub.agentSubtasks.filter(function (id) {
+      return typeof id === 'string' && id && id !== sub.id;
+    })));
+  }
+
+  function archiveSubtask(parent, archive) {
+    if (!parent || parent !== owner() || !archive || archive.parentSubChatId !== parent.id ||
+        typeof archive.id !== 'string' || !archive.id || archive.id === parent.id) return false;
+    var previous = parent.agentSubtasks;
+    var ids = getArchivedSubtaskIds(parent);
+    if (ids.includes(archive.id)) return false;
+    parent.agentSubtasks = ids.concat(archive.id);
+    if (host.persistAgentSubChat(parent, archive)) return true;
+    if (previous === undefined) delete parent.agentSubtasks;
+    else parent.agentSubtasks = previous;
+    return false;
+  }
+
   var mode = 'Normal';
   var runs = new WeakMap();
   var logs = [];
@@ -811,6 +831,8 @@
     needsApproval: needsApproval,
     getPermissions: getPermissions,
     getActionMeta: getActionMeta,
+    getArchivedSubtaskIds: getArchivedSubtaskIds,
+    archiveSubtask: archiveSubtask,
     get maxSteps() { return runtime.maxSteps; },
     getRuntimeConfig: getRuntimeConfig,
     buildModeSystemInjection: buildModeSystemInjection,

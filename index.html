@@ -16,7 +16,7 @@
   <title>MyChat</title>
   <!-- 代码高亮深色主题（hljs 官方 atom-one-dark 配色，国内高速镜像） -->
   <link rel="stylesheet" href="https://cdn.staticfile.net/highlight.js/11.9.0/styles/atom-one-dark.min.css" />
-  <link rel="stylesheet" href="style.css?v=20261228_6" />
+  <link rel="stylesheet" href="style.css?v=20261228_7" />
 </head>
 
 <body>
@@ -184,6 +184,10 @@
 
       <!-- 中间消息滚动展示区（空会话提示由 app.js 动态插入） -->
       <section id="conference-stage" class="conference-stage" aria-label="会议室" hidden></section>
+      <button type="button" id="agent-back-to-parent" class="btn-mini" hidden>
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M13 8H3m0 0 4-4M3 8l4 4"/></svg>
+        返回父对话
+      </button>
       <main id="chat-area" class="chat-area"></main>
 
       <!-- 底部输入区：输入框 + 右下角快捷模型切换器 -->
@@ -1144,7 +1148,7 @@
   <script src="modules/html-sandbox.js?v=20261127_4"></script>
   <script src="modules/chat-search.js?v=20261127_4"></script>
   <script src="modules/cloud-sync.js?v=20261127_4"></script>
-  <script src="app.js?v=20261228_6"></script>
+  <script src="app.js?v=20261228_7"></script>
   <!-- 抓包基础设施：宿主创建后立即可用，早于记忆请求模块 -->
   <script src="modules/debug-inspector.js?v=20261127_4"></script>
   <script src="modules/task-hud.js?v=20261127_4"></script>
@@ -1179,7 +1183,7 @@
   <script src="modules/preset-workbench.js?v=20261127_4"></script>
   <script src="modules/plugin-hub.js?v=20261127_4"></script>
   <script src="modules/conference-room.js?v=20261127_4"></script>
-  <script src="modules/agent-engine.js?v=20261228_6"></script>
+  <script src="modules/agent-engine.js?v=20261228_7"></script>
 </body>
 
 </html>
