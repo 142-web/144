@@ -107,7 +107,7 @@
   }
   var TODO_TOOL = 'update_todo_list';
   var TODO_STATUSES = ['pending', 'in_progress', 'done'];
-  var TODO_RULES = '拆解多步骤任务时，用 update_todo_list 的 replace 写入完整清单；每推进或完成一步，必须用 replace 同步更新对应项状态。全部完成或用户切换全新话题、任务时，必须主动调用 clear 清空旧清单，或用 replace 彻底替换为新任务清单，不得保留过时任务。';
+  var TODO_RULES = '拆解多步骤任务时，必须用 update_todo_list 的 replace 工具写入完整清单。严禁在正文回复中手写 Markdown 复选框或任何文本形式的待办列表。每推进或完成一步，必须用 replace 同步更新对应项状态。全部完成或用户切换全新话题、任务时，必须主动调用 clear 清空旧清单，或用 replace 彻底替换为新任务清单，不得保留过时任务。';
   var modes = ['Normal', 'Ask', 'Code'];
   var modeLabels = { Normal: '普通', Ask: '只读', Code: '代码' };
   var readTools = Object.freeze(['list_files', 'read_file', 'search_files']);
