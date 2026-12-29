@@ -5283,7 +5283,10 @@ body:not(.dark-mode) .plugin-dialogue-quote { color: #c2410c; }
 
 /* === [ANCHOR: CSS_SUBCHAT_MANAGER] 内部对话（子对话 / 分支）管理弹窗 === */
 #agent-back-to-parent:not([hidden]) { display: inline-flex; align-items: center; gap: 4px; align-self: flex-start; margin: 6px 12px 0; }
-.subchat-item.agent-subtask-item { margin-inline-start: 14px; }
+.agent-subtask-group { margin-inline-start: 14px; }
+.agent-subtask-toggle.btn-mini { display: inline-flex; align-items: center; gap: 4px; }
+.agent-subtask-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
+.agent-subtask-items:not([hidden]) { display: grid; gap: 8px; margin-top: 6px; }
 .modal.subchat-modal {
   z-index: 58;
 }

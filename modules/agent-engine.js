@@ -166,6 +166,40 @@
   function mountPath(value) {
     return typeof value === 'string' && value.length <= 2048 && /^[a-z]:\\[^\\]/i.test(value) && !/[\x00-\x1f]/.test(value);
   }
+  var workspaceRuleRead = Symbol('工作区规则读取');
+  var autoRuleProbe;
+  var observedWorkspaceOwner, observedWorkspacePath;
+  function workspaceRulePath(workspace) {
+    if (!mountPath(workspace)) return '';
+    var path = workspace.replace(/\\+$/, '') + '\\.roorules';
+    return mountPath(path) ? path : '';
+  }
+  function canAutoMount(path, config) {
+    return config.mounts.length < maxMounts && !config.dismissedAutoRules.includes(path) &&
+      !config.mounts.some(function (item) { return item.path === path; });
+  }
+  async function probeWorkspaceRule(sub) {
+    var workspace = sub?.workspacePath;
+    var path = workspaceRulePath(workspace);
+    if (!path || !bridgeToken || window.location.origin !== desktopOrigin || !canAutoMount(path, runtime)) return;
+    if (autoRuleProbe?.sub === sub && autoRuleProbe.workspace === workspace) return;
+    var probe = { sub: sub, workspace: workspace };
+    autoRuleProbe = probe;
+    try {
+      var content = await executeTool(workspaceRuleRead, 1, {
+        sub: sub, workspace: workspace, signal: AbortSignal.timeout(8000)
+      });
+      if (typeof content !== 'string' || autoRuleProbe !== probe || owner() !== sub || sub.workspacePath !== workspace) return;
+      var next = getRuntimeConfig();
+      if (!canAutoMount(path, next)) return;
+      next.mounts.push({ path: path, enabled: true, autoRule: true });
+      saveMounts(next, true);
+    } catch (_) {
+      // 自动探测失败不影响工作区加载，也不打扰用户。
+    } finally {
+      if (autoRuleProbe === probe) autoRuleProbe = null;
+    }
+  }
   function normalizePermissions(value) {
     var src = value && typeof value === 'object' ? value : {};
     return {
@@ -182,8 +216,13 @@
     var mounts = [];
     if (Array.isArray(data.mounts)) data.mounts.slice(0, maxMounts).forEach(function (item) {
       if (!item || !mountPath(item.path) || mounts.some(function (saved) { return saved.path === item.path; })) return;
-      mounts.push({ path: item.path, name: item.path.split('\\').pop(), enabled: item.enabled === true });
+      var mount = { path: item.path, name: item.path.split('\\').pop(), enabled: item.enabled === true };
+      if (item.autoRule === true && /\\\.roorules$/.test(item.path)) mount.autoRule = true;
+      mounts.push(mount);
     });
+    var dismissedAutoRules = Array.isArray(data.dismissedAutoRules) ? Array.from(new Set(data.dismissedAutoRules.filter(function (path) {
+      return mountPath(path) && /\\\.roorules$/.test(path);
+    }))) : [];
     var subtaskProviderId = typeof data.subtaskProviderId === 'string' ? data.subtaskProviderId.trim() : '';
     var subtaskModel = typeof data.subtaskModel === 'string' ? data.subtaskModel.trim() : '';
     if (!subtaskProviderId || !subtaskModel) {
@@ -192,6 +231,7 @@
     }
     return {
       mounts: mounts,
+      dismissedAutoRules: dismissedAutoRules,
       askPrompt: typeof data.askPrompt === 'string' ? data.askPrompt : defaultConfig.askPrompt,
       codePrompt: typeof data.codePrompt === 'string' ? data.codePrompt : defaultConfig.codePrompt,
       maxSteps: boundedInt(data.maxSteps, 1, 50, defaultConfig.maxSteps),
@@ -239,9 +279,22 @@
     if (context) signal = AbortSignal.any([context.signal, signal]);
     var parts = base ? [base] : [];
     var skipped = false;
+    var sub = context ? context.owner : owner();
+    var workspace = sub?.workspacePath;
+    var rulePath = workspaceRulePath(workspace);
     for (var item of config.mounts) {
       if (signal.aborted || (context && !contextStillValid(context))) break;
       if (!item.enabled) continue;
+      if (item.autoRule) {
+        if (item.path !== rulePath) continue;
+        try {
+          var content = await executeTool(workspaceRuleRead, 0, { sub: sub, workspace: workspace, signal: signal });
+          if (typeof content === 'string' && content.trim() && (!context || contextStillValid(context))) {
+            parts.push('【挂载规则：' + item.name + '】\n' + content);
+          }
+        } catch (_) { /* 自动规则未授权或不可读时静默跳过。 */ }
+        continue;
+      }
       try {
         var response = await bridgePost('/file/read-mounted', { path: item.path }, signal);
         if (!response.ok) { skipped = true; continue; }
@@ -549,6 +602,21 @@
   }
 
   async function executeTool(tool, args, context, approvedMcp) {
+    // 仅模块内部可发起固定根文件读取，不进入模型工具、步数或日志。
+    if (tool === workspaceRuleRead) {
+      var { sub: ruleOwner, workspace: ruleWorkspace, signal: ruleSignal } = context;
+      var stillCurrent = function () {
+        return !ruleSignal.aborted && owner() === ruleOwner && ruleOwner?.workspacePath === ruleWorkspace;
+      };
+      if (!bridgeToken || window.location.origin !== desktopOrigin || !workspaceRulePath(ruleWorkspace) || !stillCurrent()) return null;
+      var ruleResponse = await bridgePost('/tool/execute', {
+        toolName: 'read_file', workspacePath: ruleWorkspace,
+        args: { filePath: '.roorules', maxLines: args === 1 ? 1 : 0 }
+      }, ruleSignal);
+      if (!ruleResponse.ok) return null;
+      var rule = await ruleResponse.json();
+      return stillCurrent() && typeof rule?.content === 'string' ? rule.content : null;
+    }
     var mcp = resolveMcpTool(tool);
     if (mcp) {
       if (!context || !contextStillValid(context)) return result('STALE_CONTEXT', 'mcp_tool');
@@ -948,13 +1016,17 @@
         runs.delete(sub);
         checkActiveContext();
         syncWorkspace();
+        void probeWorkspaceRule(sub);
         record('配置');
       } else {
         var next = getRuntimeConfig();
-        if (next.mounts.some(function (item) { return item.path === data.path; })) return host.showToast('文件已重新授权');
-        if (next.mounts.length >= maxMounts) return host.showToast('挂载数量已达上限');
-        next.mounts.push({ path: data.path, enabled: false });
-        saveMounts(next);
+        var existing = next.mounts.find(function (item) { return item.path === data.path; });
+        if (!existing && next.mounts.length >= maxMounts) return host.showToast('挂载数量已达上限');
+        var wasDismissed = next.dismissedAutoRules.includes(data.path);
+        next.dismissedAutoRules = next.dismissedAutoRules.filter(function (path) { return path !== data.path; });
+        if (!existing) next.mounts.push({ path: data.path, enabled: false });
+        if ((!existing || wasDismissed) && !saveMounts(next)) return;
+        if (existing) host.showToast('文件已重新授权');
       }
     } catch (_) {
       if (!controller.signal.aborted && menu.open) host.showToast(messages.PROXY_UNAVAILABLE);
@@ -965,11 +1037,13 @@
       trigger.disabled = false;
     }
   }
-  function saveMounts(next) {
+  function saveMounts(next, silent) {
     next = normalizeConfig(next);
-    if (host.saveAgentConfig(next)) runtime = next;
-    else host.showToast('设置保存失败');
-    renderMounts();
+    var saved = host.saveAgentConfig(next);
+    if (saved) runtime = next;
+    else if (!silent) host.showToast('设置保存失败');
+    if (menu?.open) renderMounts();
+    return saved;
   }
   function renderMounts() {
     var list = menu.querySelector('#agent-mount-list');
@@ -996,6 +1070,9 @@
       var remove = button('trash', '移除 ' + item.name, 'agent-console-icon');
       remove.onclick = function () {
         var next = getRuntimeConfig();
+        var mounted = next.mounts.find(function (entry) { return entry.path === item.path; });
+        if (!mounted) return;
+        if (mounted.autoRule) next.dismissedAutoRules.push(mounted.path);
         next.mounts = next.mounts.filter(function (entry) { return entry.path !== item.path; });
         saveMounts(next);
       };
@@ -1203,6 +1280,8 @@
         var sub = menuOwner;
         if (!sub || !await window.showAppConfirm('清除当前工作区？', { title: '重置路径' }) || !menu.open || menuOwner !== sub || owner() !== sub) return;
         delete sub.workspacePath;
+        if (autoRuleProbe?.sub === sub) autoRuleProbe = null;
+        observedWorkspacePath = undefined;
         if (!persistSubChat(sub)) host.showToast('设置保存失败');
         runs.delete(sub);
         if (configuring) configuring.abort();
@@ -1256,6 +1335,7 @@
     selectTab(0, false);
     menu.classList.add('show');
     menu.showModal();
+    void probeWorkspaceRule(menuOwner);
     updateProxyStatus();
   }
 
@@ -1317,6 +1397,11 @@
   });
   function onContextChanged() {
     var sub = owner();
+    if (sub !== observedWorkspaceOwner || sub?.workspacePath !== observedWorkspacePath) {
+      observedWorkspaceOwner = sub;
+      observedWorkspacePath = sub?.workspacePath;
+      void probeWorkspaceRule(sub);
+    }
     if (sub !== modeOwner) {
       modeOwner = sub;
       mode = sub?.parentSubChatId ? normalizeModeName(sub.agentMode) || 'Ask' : defaultMode;

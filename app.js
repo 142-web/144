@@ -1367,11 +1367,16 @@
           preventDuplicates: config.preventDuplicates,
           subtaskProviderId: typeof config.subtaskProviderId === 'string' ? config.subtaskProviderId : '',
           subtaskModel: typeof config.subtaskModel === 'string' ? config.subtaskModel : '',
-          // 只保存挂载元数据，不保存文件正文或会话授权。
+          // 只保存挂载与移除记录，不保存文件正文或会话授权。
+          dismissedAutoRules: Array.isArray(config.dismissedAutoRules) ? config.dismissedAutoRules.filter(function (path) {
+            return typeof path === 'string';
+          }) : [],
           mounts: Array.isArray(config.mounts) ? config.mounts.slice(0, 12).filter(function (item) {
             return item && typeof item.path === 'string' && typeof item.name === 'string';
           }).map(function (item) {
-            return { path: item.path, name: item.name, enabled: item.enabled === true };
+            var mount = { path: item.path, name: item.name, enabled: item.enabled === true };
+            if (item.autoRule === true) mount.autoRule = true;
+            return mount;
           }) : []
         }));
         return true;
@@ -10277,11 +10282,14 @@
     return datePart + ' ' + timePart;
   }
 
+  var expandedSubtaskGroups = new Set();
+
   /**
    * 打开内部对话管理弹窗
    */
   function openSubChatModal() {
     if (!els.subchatModal) return;
+    expandedSubtaskGroups.clear();
     var session = getCurrentSession();
     if (session) ensureSessionSubChats(session);
     renderSubChatList();
@@ -10325,7 +10333,12 @@
     var session = getCurrentSession();
     if (!session) return;
     var list = ensureSessionSubChats(session);
-    if (subChatBatchScope !== session) { subChatBatchScope = session; selectedSubChatIds.clear(); els.subchatList.classList.remove('batch-selecting'); }
+    if (subChatBatchScope !== session) {
+      expandedSubtaskGroups.clear();
+      subChatBatchScope = session;
+      selectedSubChatIds.clear();
+      els.subchatList.classList.remove('batch-selecting');
+    }
     selectedSubChatIds.forEach(function (id) { if (!list.some(function (item) { return item.id === id; })) selectedSubChatIds.delete(id); });
     els.subchatList.appendChild(createBatchToolbar('subchats', selectedSubChatIds, ['all','delete']));
 
@@ -10340,11 +10353,8 @@
       if (children.length) archivedByParent.set(parent, children);
       children.forEach(function (child) { nestedIds.add(child.id); });
     });
-    list.filter(function (sub) { return !nestedIds.has(sub.id); }).flatMap(function (sub) {
-      return [sub].concat(archivedByParent.get(sub) || []);
-    }).forEach(function (sub) {
+    function renderItem(sub, nested) {
       var active = sub.id === session.activeSubChatId;
-      var nested = nestedIds.has(sub.id);
       var item = document.createElement('div');
       item.className = 'subchat-item' + (active ? ' active' : '') + (nested ? ' agent-subtask-item' : '');
       item.setAttribute('data-sub-id', sub.id);
@@ -10433,7 +10443,38 @@
       item.appendChild(check);
       item.appendChild(info);
       item.appendChild(actions);
-      els.subchatList.appendChild(item);
+      return item;
+    }
+
+    list.forEach(function (sub) {
+      if (nestedIds.has(sub.id)) return;
+      els.subchatList.appendChild(renderItem(sub, false));
+      var children = archivedByParent.get(sub);
+      if (!children) return;
+
+      var group = document.createElement('div');
+      group.className = 'agent-subtask-group';
+      var toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'btn-mini agent-subtask-toggle';
+      toggle.innerHTML = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg>';
+      toggle.append('子任务 (' + children.length + ')');
+      var items = document.createElement('div');
+      items.className = 'agent-subtask-items';
+      function setExpanded(expanded) {
+        items.hidden = !expanded;
+        toggle.setAttribute('aria-expanded', String(expanded));
+      }
+      setExpanded(expandedSubtaskGroups.has(sub.id));
+      toggle.addEventListener('click', function () {
+        var expanded = items.hidden;
+        if (expanded) expandedSubtaskGroups.add(sub.id);
+        else expandedSubtaskGroups.delete(sub.id);
+        setExpanded(expanded);
+      });
+      children.forEach(function (child) { items.appendChild(renderItem(child, true)); });
+      group.append(toggle, items);
+      els.subchatList.appendChild(group);
     });
   }
 
