@@ -1297,6 +1297,10 @@ body.dark-mode .agent-approval-btn.is-approve { color: #5ad1aa; }
 body.dark-mode .agent-approval-btn.is-reject { color: #ff8b94; }
 .agent-approval-btn:disabled { opacity: .45; cursor: not-allowed; }
 .agent-subtask-card { border-style: dashed; }
+.agent-subtask-card[data-subchat-id] { cursor: pointer; }
+.agent-subtask-card[data-subchat-id]:hover,
+.agent-subtask-card[data-subchat-id]:focus-visible { border-color: var(--accent); }
+.agent-subtask-link-icon { flex-shrink: 0; opacity: .7; }
 .agent-todo-card { display: block; }
 .agent-feature-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .agent-feature-icon { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-width: 26px; min-height: 26px; padding: 4px; border: 0; border-radius: 6px; background: transparent; color: var(--text-muted); cursor: pointer; font: inherit; }
@@ -6985,6 +6989,7 @@ body.dark-mode .agent-mode-capsule[data-mode="Code"] .agent-mode-switch { color:
 .agent-console::backdrop { background: #0006; }
 .agent-console .agent-console-card { box-sizing: border-box; max-height: calc(100dvh - 32px); background: var(--panel); border: 1px solid var(--border); padding: 14px; }
 .agent-console header, .agent-console-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.agent-console-row[data-requires-subtask][hidden] { display: none; }
 .agent-console input:not([type="checkbox"]), .agent-console textarea, .agent-console select { box-sizing: border-box; min-width: 0; max-width: 100%; padding: 6px 8px; color: inherit; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; font: inherit; }
 .agent-console input[type="number"] { width: 90px; }
 #agent-workspace-path { flex: 1; }

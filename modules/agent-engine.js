@@ -144,7 +144,7 @@
     { key: 'autoApproveRead', label: '自动允许读取文件' },
     { key: 'autoApproveWrite', label: '自动允许写入/修改文件' },
     { key: 'autoApproveCommand', label: '自动允许执行命令' },
-    { key: 'autoApproveSubtask', label: '自动允许派发子任务' },
+    { key: 'autoApproveSubtask', label: '自动允许派发子任务', requiresSubtask: true },
     { key: 'autoApproveMcp', label: '自动允许 MCP 工具' }
   ]);
   var messages = Object.freeze({
@@ -386,6 +386,8 @@
   }
 
   var mode = 'Normal';
+  var defaultMode = mode;
+  var modeOwner = null;
   var runs = new WeakMap();
   var logs = [];
   var active = null;
@@ -831,6 +833,7 @@
     return node;
   }
   function renderMode() {
+    if (!capsule) return;
     capsule.dataset.mode = mode;
     var label = 'Agent：' + modeLabels[mode];
     modeButton.title = label;
@@ -853,6 +856,7 @@
     if (!container) return;
     var sub = menuOwner;
     var perms = getPermissions(sub);
+    container.querySelector('[data-requires-subtask]').hidden = perms.subtaskEnabled !== true;
     container.querySelectorAll('input[data-perm-key]').forEach(function (input) {
       input.checked = perms[input.dataset.permKey] === true;
       input.disabled = !sub;
@@ -1164,7 +1168,7 @@
         '<div class="agent-section-head"><span>当前对话权限与自动放行</span><span class="agent-perm-hint">仅对当前子对话生效，新对话默认全关</span></div>' +
         '<div id="agent-subchat-permissions" class="agent-perm-list">' +
         permissionDefs.map(function (item) {
-          return '<div class="agent-console-row"><span>' + item.label + '</span>' +
+          return '<div class="agent-console-row"' + (item.requiresSubtask ? ' data-requires-subtask hidden' : '') + '><span>' + item.label + '</span>' +
             '<label class="ui-switch ui-switch-sm"><input type="checkbox" aria-label="' + item.label + '" data-perm-key="' + item.key + '"><span class="ui-switch-track"></span></label></div>';
         }).join('') + '</div>' +
         '<div>运行日志</div><pre id="agent-options-logs"></pre></section>' +
@@ -1272,6 +1276,7 @@
     var more = button('menu', 'Agent 控制台');
     modeButton.addEventListener('click', function () {
       mode = modes[(modes.indexOf(mode) + 1) % modes.length];
+      if (!modeOwner?.parentSubChatId) defaultMode = mode;
       checkActiveContext();
       renderMode();
       record('模式');
@@ -1311,11 +1316,21 @@
     getLogs: function () { return logs.slice(); }
   });
   function onContextChanged() {
+    var sub = owner();
+    if (sub !== modeOwner) {
+      modeOwner = sub;
+      mode = sub?.parentSubChatId ? normalizeModeName(sub.agentMode) || 'Ask' : defaultMode;
+      renderMode();
+    }
     checkActiveContext();
     refreshPins();
-    if (menu && menu.open && menuOwner !== owner()) {
-      if (configuring) configuring.abort();
-      menu.close();
+    if (menu && menuOwner !== sub) {
+      if (menu.open) {
+        if (configuring) configuring.abort();
+        menu.close();
+      }
+      menuOwner = sub;
+      syncSubChatPermissions();
     }
   }
   window.addEventListener('mychat-context-changed', onContextChanged);
@@ -1332,6 +1347,7 @@
     } catch (_) { /* 启动发现失败不打扰用户。 */ }
   }());
   // 自动重试先挂载输入上方轨道；若脚本被延后加载则再尝试一次。
+  onContextChanged();
   mount();
   if (!capsule) window.addEventListener('DOMContentLoaded', mount, { once: true });
 }());

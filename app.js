@@ -1127,7 +1127,7 @@
     },
     setCurrentPreset: function (presetId) {
       var session = getCurrentSession();
-      if (!session) return false;
+      if (!session || getActiveSubChat(session)?.parentSubChatId) return false;
       session.presetId = presetId && getPresetById(presetId) ? presetId : null;
       var openingApplied = applyPresetOpeningToSession(session, getPresetById(session.presetId));
       session.updatedAt = Date.now();
@@ -1332,6 +1332,7 @@
             list.some(function (item) { return item.id === archive.id; })) return false;
         var archivedSub = {
           id: archive.id, parentSubChatId: sub.id, title: archive.title, updatedAt: Date.now(),
+          presetId: null, agentMode: archive.agentMode === 'Code' ? 'Code' : 'Ask',
           messages: normalizeMessageArray(archive.messages), memoryData: createEmptyMemoryData()
         };
         if (typeof sub.workspacePath === 'string') archivedSub.workspacePath = sub.workspacePath;
@@ -1438,7 +1439,7 @@
       }
       var macros = window.MyChatTavernMacros;
       function build() {
-        var preset = getPresetById(snapshot.presetId);
+        var preset = getSubChatPreset(snapshot, owner);
         var prepared = macros ? macros.preparePreset(preset, snapshot) : preset;
         var triggerIndex = snapshot.messages.length > sourceCount ? sourceCount : null;
         var result = assembleRequestContext(snapshot, snapshot.messages, snapshot.params, triggerIndex, cursor, prepared, [], '', subId);
@@ -3173,7 +3174,7 @@
    * 内部对话（子对话 / 分支）结构兜底与同步（幂等）
    * - 会话缺少 subChats 时自动补建一个「主对话」，并把原 messages 收进去
    * - 始终把当前激活子对话的 messages 暴露为 session.messages（渲染 / 发送逻辑无需改动）
-   * 注意：params 按子对话独立保存；预设（presetId）仍由会话共享。
+   * 注意：params 按子对话独立保存；普通子对话共享会话预设，Agent 子任务存档固定为空。
    * @param {object} session 会话对象
    * @returns {array} 该会话的 subChats 列表
    */
@@ -5662,7 +5663,7 @@
    * - 内容来自当前会话绑定预设下「已开启且非空」的模块拼接结果
    */
   function createSystemFloorRow(session) {
-    var preset = session ? getPresetById(session.presetId) : null;
+    var preset = getSubChatPreset(session);
     var enabledCount = 0;
     if (preset && Array.isArray(preset.modules)) {
       preset.modules.forEach(function (mod) {
@@ -6088,7 +6089,11 @@
       var line = args?.line || args?.startLine;
       if (target && Number.isSafeInteger(line) && line > 0) target += ':' + line;
     }
-    return { name: name, target: target.replace(/\s+/g, ' ').slice(0, 120) };
+    var trace = { name: name, target: target.replace(/\s+/g, ' ').slice(0, 120) };
+    if (name === 'delegate_subtask' && typeof call.subChatId === 'string' && call.subChatId.trim()) {
+      trace.subChatId = call.subChatId;
+    }
+    return trace;
   }
 
   function normalizeMessageToolCalls(msg) {
@@ -6134,6 +6139,7 @@
         item.appendChild(preview);
       }
       group.appendChild(item);
+      if (trace.subChatId) restoreAgentSubtaskCard(messageEl, trace.subChatId);
     });
   }
 
@@ -8847,10 +8853,12 @@
   /**
    * 取当前会话绑定的大预设：未绑定或已失效时返回 null
    */
+  function getSubChatPreset(session, sub = getActiveSubChat(session)) {
+    return session && !sub?.parentSubChatId ? getPresetById(session.presetId) : null;
+  }
+
   function getCurrentSessionPreset() {
-    var session = getCurrentSession();
-    if (!session) return null;
-    return getPresetById(session.presetId);
+    return getSubChatPreset(getCurrentSession());
   }
 
   // 词库仅在消费时拼装，保留前缀与词条各自的编辑数据。
@@ -8959,8 +8967,7 @@
    * 按当前会话绑定的预设拼出要发送的系统提示词（供请求组装调用）
    */
   function buildSessionSystemPrompt(session) {
-    if (!session || !session.presetId) return '';
-    return buildPresetSystemPrompt(getPresetById(session.presetId));
+    return buildPresetSystemPrompt(getSubChatPreset(session));
   }
 
   /**
@@ -9007,7 +9014,8 @@
   function renderPresetSelect() {
     if (!els.presetSelect) return;
     var session = getCurrentSession();
-    var selectedId = session && getPresetById(session.presetId) ? session.presetId : '';
+    var archived = !!getActiveSubChat(session)?.parentSubChatId;
+    var selectedId = getSubChatPreset(session)?.id || '';
 
     els.presetSelect.innerHTML = '';
     selectedPresetIds.forEach(function (id) { if (!getPresetById(id)) selectedPresetIds.delete(id); });
@@ -9017,7 +9025,7 @@
     placeholder.textContent = '未选择预设（不使用系统提示词）';
     els.presetSelect.appendChild(placeholder);
 
-    promptPresets.forEach(function (preset) {
+    (archived ? [] : promptPresets).forEach(function (preset) {
       var opt = document.createElement('option');
       opt.value = preset.id;
       opt.textContent = preset.name;
@@ -9045,8 +9053,7 @@
   function renderPresetModules() {
     if (!els.presetModuleList) return;
     els.presetModuleList.innerHTML = '';
-    var session = getCurrentSession();
-    var preset = session && getPresetById(session.presetId) ? getPresetById(session.presetId) : null;
+    var preset = getCurrentSessionPreset();
 
     if (!preset) {
       els.presetModuleList.appendChild(
@@ -9316,7 +9323,7 @@
    */
   function handlePresetSelectChange(value) {
     var session = getCurrentSession();
-    if (!session) return;
+    if (!session || getActiveSubChat(session)?.parentSubChatId) return;
 
     var presetId = value && getPresetById(value) ? value : null;
     session.presetId = presetId;
@@ -9362,7 +9369,7 @@
 
     // 创建后自动把当前对话切换到该新大预设
     var session = getCurrentSession();
-    if (session) {
+    if (session && !getActiveSubChat(session)?.parentSubChatId) {
       session.presetId = preset.id;
       session.updatedAt = Date.now();
       persistSessions();
@@ -9641,7 +9648,8 @@
   function renderTopPresetSelect() {
     if (!els.topPresetSelect) return;
     var session = getCurrentSession();
-    var selectedId = session && getPresetById(session.presetId) ? session.presetId : '';
+    var archived = !!getActiveSubChat(session)?.parentSubChatId;
+    var selectedId = getSubChatPreset(session)?.id || '';
 
     els.topPresetSelect.innerHTML = '';
     selectedPresetIds.forEach(function (id) { if (!getPresetById(id)) selectedPresetIds.delete(id); });
@@ -9651,7 +9659,7 @@
     none.textContent = '不启用预设（无系统提示词）';
     els.topPresetSelect.appendChild(none);
 
-    promptPresets.forEach(function (preset) {
+    (archived ? [] : promptPresets).forEach(function (preset) {
       var opt = document.createElement('option');
       opt.value = preset.id;
       opt.textContent = preset.name;
@@ -10525,6 +10533,8 @@
     renderMessages();
     refreshQuickParamsPanel();
     refreshPresetButtonState();
+    if (topPresetOpen) { renderTopPresetSelect(); renderTopPresetModules(); }
+    if (els.presetModal && els.presetModal.classList.contains('show')) { renderPresetSelect(); renderPresetModules(); }
     scheduleCloudUpload();
     renderSubChatList();
     refreshMemoryContext();
@@ -11366,8 +11376,6 @@
     });
   }
 
-  var AGENT_SUBTASK_REPORT_RULE = '你正在执行独立后台子任务：只使用已授权的工具，完成后用简体中文给出精简可执行的结果与格式，不要复述思考过程。';
-
   function normalizeSubtaskArgs(args, mainMode) {
     if (!args || typeof args !== 'object' || Array.isArray(args)) {
       return { ok: false, error: '子任务参数必须是对象' };
@@ -11442,6 +11450,41 @@
       card.appendChild(summary);
     }
     return card;
+  }
+
+  function findAgentSubtaskArchive(session, subChatId) {
+    return session?.subChats?.find(function (sub) { return sub.id === subChatId && sub.parentSubChatId; });
+  }
+
+  function bindAgentSubtaskCard(card, session, subChatId) {
+    if (!card || !findAgentSubtaskArchive(session, subChatId) || card.dataset.subchatId) return;
+    card.dataset.subchatId = subChatId;
+    card.setAttribute('role', 'button');
+    card.tabIndex = 0;
+    card.title = '打开子任务对话';
+    card.querySelector('.agent-approval-actions')?.remove();
+    card.querySelector('.agent-approval-detail')?.remove();
+    card.querySelector('.agent-approval-head')?.insertAdjacentHTML('beforeend', '<svg class="agent-subtask-link-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h9m-4-4 4 4-4 4"/></svg>');
+    card.addEventListener('click', function () {
+      if (session === getCurrentSession() && findAgentSubtaskArchive(session, subChatId)) switchSubChat(subChatId);
+    });
+    card.addEventListener('keydown', function (event) {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      card.click();
+    });
+  }
+
+  function restoreAgentSubtaskCard(bubble, subChatId) {
+    var session = getCurrentSession();
+    var archive = findAgentSubtaskArchive(session, subChatId);
+    if (!archive || Array.from(bubble.querySelectorAll('.agent-subtask-card[data-subchat-id]')).some(function (card) {
+      return card.dataset.subchatId === subChatId;
+    })) return;
+    var card = createAgentSubtaskCard({ label: archive.title });
+    updateAgentApprovalCard(card, 'approved', '子任务完成');
+    bindAgentSubtaskCard(card, session, subChatId);
+    mountAgentApprovalCard(bubble, card);
   }
 
   function mountAgentSubtaskCard(task, bubble, meta) {
@@ -11557,6 +11600,7 @@
 
     var statusCard = options.approvalCard || null;
     if (statusCard) {
+      statusCard.classList.add('agent-subtask-card');
       updateAgentApprovalCard(statusCard, 'running', '子任务准备中');
       task.approvalCard = statusCard;
     } else {
@@ -11586,9 +11630,9 @@
     if (isAborted()) return finishWith('aborted', '已取消', { ok: false, error: '请求已中止' });
     if (!contextValid()) return finishWith('aborted', '已取消', { ok: false, error: '子任务上下文已变更' });
 
+    // 后台子任务独立组装，不经过父对话的聊天预设管道。
     var localMessages = [];
-    var systemText = [modePrompt, AGENT_SUBTASK_REPORT_RULE].filter(function (part) { return !!part; }).join('\n\n');
-    if (systemText) localMessages.push({ role: 'system', content: systemText });
+    if (modePrompt) localMessages.push({ role: 'system', content: modePrompt });
     localMessages.push({
       role: 'user',
       content: '子任务目标：\n' + normalized.goal + (normalized.context ? '\n\n背景信息：\n' + normalized.context : '')
@@ -11759,11 +11803,13 @@
           });
         }
       }
+      var subChatId = null;
       if (contextValid() && typeof agent.archiveSubtask === 'function') {
         var archiveId = genSubChatId();
         var saved = agent.archiveSubtask(agentContext.owner, {
           id: archiveId,
           parentSubChatId: agentContext.owner.id,
+          agentMode: effectiveTitle,
           title: '子任务 · ' + normalized.goal.replace(/\s+/g, ' ').slice(0, 40),
           messages: [
             { role: 'user', content: normalized.goal, id: archiveId + '_goal' },
@@ -11771,14 +11817,19 @@
           ]
         });
         if (!saved) showToast('子任务存档失败');
-        else if (subchatModalOpen) renderSubChatList();
+        else {
+          subChatId = archiveId;
+          bindAgentSubtaskCard(statusCard, getCurrentSession(), subChatId);
+          if (subchatModalOpen) renderSubChatList();
+        }
       }
       return finishWith('approved', '子任务完成（' + steps + ' 步）', {
         ok: true,
         mode: effectiveMode,
         model: model.id,
         steps: steps,
-        summary: finalSummary
+        summary: finalSummary,
+        subChatId: subChatId
       });
     } catch (err) {
       if (isAborted()) return finishWith('aborted', '已取消', { ok: false, error: '请求已中止' });
@@ -11846,7 +11897,7 @@
     var keepScroll = opts.keepScroll === true;
 
     // 预设先按原顺序执行赋值，保证检索与正文读取相同宏变量；不构造正文快照。
-    var activePreset = session && session.presetId ? getPresetById(session.presetId) : null;
+    var activePreset = getSubChatPreset(session, targetSubChat);
     var preparedPreset = window.MyChatTavernMacros ? window.MyChatTavernMacros.preparePreset(activePreset, session) : activePreset;
 
     // 严格串行：总结全部落盘 → 检索最新索引 → 构造正文与世界书。
@@ -12478,6 +12529,7 @@
             var approvedMcp = null;
             var resultString = '已达步数上限，未执行';
             var approvalCard = null;
+            var subtaskResult = null;
             if (agentStepCount < agentStepLimit) {
               if (!canUseAgent()) throw new Error('工具上下文已变更');
               agentStepCount++;
@@ -12528,7 +12580,7 @@
                     renderAssistantBubble(bubble, task.latestRender, false);
                   }
                   if (isDelegate) {
-                    var subtaskResult = await runAgentSubtask({
+                    subtaskResult = await runAgentSubtask({
                       task: task,
                       bubble: bubble,
                       agent: agent,
@@ -12577,13 +12629,19 @@
               if (!canUseAgent()) throw new Error('工具上下文已变更');
               var preview = function (text, limit) { return text.length > limit ? text.slice(0, limit) + '…' : text; };
               toolTraceRecords.push({name:preview(fnName, 64), args:preview(tc.function.arguments, 640), result:preview(resultString, 1600)});
-              compactToolCalls.push(summarizeToolCall(tc, mcpTool));
+              var toolTrace = summarizeToolCall(tc, mcpTool);
+              if (subtaskResult?.subChatId) {
+                toolTrace.subChatId = subtaskResult.subChatId;
+                toolTrace.target = subtaskResult.mode === 'code' ? 'Code' : 'Ask';
+              }
+              compactToolCalls.push(toolTrace);
               responseMsg.toolCalls = compactToolCalls;
               if (task.isViewingTarget()) {
                 assistantMsg.toolCalls = compactToolCalls;
                 mountToolTraceBubble(bubble, compactToolCalls, toolTraceRecords);
               }
               agentToolTraces.set(responseMsg, toolTraceRecords);
+              if (subtaskResult?.subChatId && !flushSave()) showToast('子任务链接保存失败');
             }
             var toolMessage = { role: 'tool', tool_call_id: tc.id, name: fnName, content: resultString };
             requestMessages.push(toolMessage);
