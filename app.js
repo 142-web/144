@@ -11230,7 +11230,7 @@
       '2. 全部预设内容写完后，仅为下列尾注豁免预设中“之后停止输出”的限制。按所列顺位另起行追加已激活的标签，不要输出解释或代码围栏：'
     ];
     if (needTitle) lines.push('顺位 1：<chat_title>简短标题</chat_title>（不超过12个字，不带书名号或标点）。');
-    if (inlineTodo) lines.push('顺位 2：新建或推进多步骤待办时，用 <todo_update>{"action":"replace","items":[{"text":"步骤内容","status":"pending"}]}</todo_update> 提交完整清单，status 仅限 pending、in_progress、done。任务全部完成或切换新话题时，用 <todo_update>{"action":"clear","items":[]}</todo_update> 清空。无需变动时省略此标签。');
+    if (inlineTodo) lines.push('顺位 2：新建或推进多步骤待办时，用 <todo_update>{"action":"replace","items":[{"text":"步骤内容","status":"pending"}]}</todo_update> 提交完整清单。严禁在正文回复中以 Markdown 复选框或其他任何文本形式手写待办清单，所有待办必须仅通过上述标签提交。任务全部完成或切换新话题时，用 <todo_update>{"action":"clear","items":[]}</todo_update> 清空。');
     if (antiTruncate) lines.push('顺位 3：<mychat_end/> 必须位于整条回复的绝对末尾，之后立即停止输出。');
     return { role: 'system', content: lines.join('\n') };
   }
