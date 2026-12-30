@@ -1298,6 +1298,7 @@
     } finally { mcpBusy = false; mcpOpened = false; renderMcpPanel(); }
   }
   function selectTab(index, focus) {
+    menu.classList.toggle('wf-wide', index === 4);
     var tabs = menu.querySelectorAll('[role="tab"]');
     tabs.forEach(function (tab, i) {
       tab.setAttribute('aria-selected', String(index === i));

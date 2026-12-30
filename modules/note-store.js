@@ -54,7 +54,7 @@
     if (!(scope === 'global' ? host.saveGlobalNotes(notes) : host.saveSubChatNotes(sub, notes))) throw new Error('文档保存失败');
   }
 
-  function writeNote(title, content, mode, category, scope = 'subchat', sub = owner()) {
+  function writeNote(title, content, mode, category, scope = 'subchat', sub = owner(), routing) {
     var name = titleOf(title);
     if (mode !== 'replace' && mode !== 'append') throw new Error('写入方式无效');
     if (typeof content !== 'string' || (category !== undefined && typeof category !== 'string')) throw new Error('文档内容或分类无效');
@@ -63,7 +63,7 @@
     var previous = notes[index];
     var note = { id: previous?.id || makeId(), title: name, category: category === undefined ? previous?.category || '' : category.trim(),
       content: mode === 'append' ? (previous?.content || '') + content : content,
-      alwaysInject: previous?.alwaysInject === true, ...injection(previous), scope, updatedAt: Date.now() };
+      alwaysInject: (routing ?? previous)?.alwaysInject === true, ...injection(routing ?? previous), scope, updatedAt: Date.now() };
     if (index < 0) notes.push(note);
     else notes[index] = note;
     persist(scope, sub, notes);
