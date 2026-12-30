@@ -1233,6 +1233,7 @@
       return { sessions: added.length, presets: addedPresets.length, ids: added.map(function (s) { return s.id; }) };
     },
 
+    createWorkflowAsk: function () { return askWorkflowModel.bind(null, resolveActiveTarget()); },
     getWorkflowData: function (field) {
       if (field !== 'workflows' && field !== 'workflowGlobalMounts') return [];
       var list = readStorageValue(STATE_STORAGE[field]);
@@ -10868,6 +10869,29 @@
     return messages.length;
   }
 
+  // 在同一份快照上定位，再倒序插入；系统资料、白板与预输入不占对话深度。
+  function routeContextSlots(messages, slots, front) {
+    var last = findRequestDepth1Index(messages), floors = [], buckets = new Map();
+    for (var i = Math.min(last, messages.length - 1); i >= front; i--) {
+      if (messages[i].role === 'user' || messages[i].role === 'assistant') floors.push(i);
+    }
+    slots.forEach(function (slot) {
+      if (!slot || typeof slot.content !== 'string' || !slot.content.trim()) return;
+      var index = last;
+      if (slot.position === 'after_system') index = front;
+      else if (slot.position === 'after_last_user') index = Math.min(last + 1, messages.length);
+      else if (slot.position === 'at_depth') {
+        var depth = Number.isSafeInteger(slot.depth) && slot.depth > 0 ? slot.depth : 2;
+        index = floors[Math.min(depth, floors.length) - 1] ?? last;
+      }
+      if (!buckets.has(index)) buckets.set(index, []);
+      buckets.get(index).push({role:'system', content:slot.content});
+    });
+    Array.from(buckets.keys()).sort(function (a,b) { return b-a; }).forEach(function (index) {
+      messages.splice(index, 0, ...buckets.get(index));
+    });
+  }
+
   // 正文与只读预览共用同一套组装顺序；调用者负责发送前总结 / 检索。
   function assembleRequestContext(session, targetMessages, params, cutoffUserIndex, summarizedFloorCursor, preparedPreset, retrievalTriggers, retrievalBookId, targetSubChatId, autoTitleTarget, memoryOptions) {
     // 上下文快照：剥离历史思维链，绝不外发 reasoning 字段；按楼层 + 上下文上限双重截断
@@ -10875,7 +10899,13 @@
     // 先按原模块顺序赋值，再展开预设和历史读取，禁止按角色分组后重复执行赋值。
     var pinned = collectPinnedReferences(session, targetMessages || [], cutoffUserIndex);
     var todoOwner = (session.subChats || []).find(function (sub) { return sub.id === targetSubChatId; });
-    var documentsText = window.MyChatNoteStore?.getAlwaysInjectBlock(todoOwner) || '';
+    var store = window.MyChatNoteStore;
+    var slots = store?.getAlwaysInjectSlots?.(todoOwner) ?? [];
+    if (!store?.getAlwaysInjectSlots && store?.getAlwaysInjectBlock) {
+      var legacy = store.getAlwaysInjectBlock(todoOwner);
+      if (legacy) slots.push({position:'after_system', content:legacy});
+    }
+    slots = slots.concat(memoryOptions?.workflowSlots || []);
     var todoAgent = window.MyChatAgent;
     var todoText = todoAgent && todoAgent.getTodoSystemBlock ? todoAgent.getTodoSystemBlock(todoOwner) : '';
     var requestMessages = buildApiMessages(
@@ -10946,7 +10976,7 @@
         role: 'system',
         content: replaceMacros(mergedSystemPrompt, session)
       };
-      if (pinned.text || memoryV4Injection || memoryOptions && memoryOptions.modeSystemText) mainSystemMessage._v4MainSystem = true;
+      if (slots.length || pinned.text || memoryV4Injection || memoryOptions && memoryOptions.modeSystemText) mainSystemMessage._v4MainSystem = true;
       requestMessages.unshift(mainSystemMessage);
     }
 
@@ -11038,7 +11068,7 @@
 
     var modeSystemText = memoryOptions && memoryOptions.modeSystemText;
     var v4MainIndex = -1;
-    if ((pinned.text || memoryV4Injection || modeSystemText) && mainSystemMessage) {
+    if (mainSystemMessage) {
       v4MainIndex = requestMessages.findIndex(function (msg) {
         return msg === mainSystemMessage || msg._v4MainSystem === true ||
           (msg.role === 'system' && msg.content === mainSystemMessage.content);
@@ -11062,14 +11092,28 @@
       }
     }
     if (pinned.text) requestMessages.splice(v4MainIndex + 1, 0, {role:'system', content:pinned.text});
-    if (documentsText) requestMessages.splice(findRequestDepth1Index(requestMessages), 0, {role:'system', content:documentsText});
-    // 动态白板排在已有 depth=1 注入之后，不改变稳定的请求前缀。
-    var todoIndex = todoText ? findRequestDepth1Index(requestMessages) : -1;
-    if (todoText) requestMessages.splice(todoIndex, 0, {role:'system', content:todoText});
-    if (pinned.text || memoryV4Injection || modeSystemText) requestMessages.forEach(function (msg) { delete msg._v4MainSystem; });
+    // 保留 Pin 与记忆库前缀，白板更新时仍放在本轮动态资料之前。
+    var todoMessage = {role:'system', content:todoText};
+    if (todoText) requestMessages.splice(findRequestDepth1Index(requestMessages), 0, todoMessage);
+    var slotFront = v4MainIndex + 1 + Number(!!pinned.text) + Number(!!memoryV4Injection);
+    // 保留未插入资料的底稿。主模型中途选调技能时只重排资料，不再执行预设与记忆管道。
+    var slotBase = memoryOptions?.workflowSlots ? requestMessages.slice() : null;
+    if (slots.length) routeContextSlots(requestMessages, slots, slotFront);
+    var todoIndex = todoText ? requestMessages.indexOf(todoMessage) : -1;
+    function appendSlots(messages, extra) {
+      const oldLength = baseLength;
+      slots.push(...extra);
+      const updated = slotBase.slice();
+      routeContextSlots(updated, slots, slotFront);
+      messages.splice(0, oldLength, ...updated);
+      baseLength = updated.length;
+      return todoText ? updated.indexOf(todoMessage) : -1;
+    }
+    var baseLength = requestMessages.length;
+    if (slots.length || pinned.text || memoryV4Injection || modeSystemText) requestMessages.forEach(function (msg) { delete msg._v4MainSystem; });
     var transportTail = buildTransportTail(autoTitleTarget, memoryOptions && memoryOptions.inlineTodo, params.antiTruncateEnabled === true);
     if (transportTail) requestMessages.push(transportTail);
-    return {apiMessages:requestMessages, history:includedHistory, todoIndex:todoIndex, hasTodoBlock:!!todoText, transportTail:transportTail, memoryV4:memoryV4Injection && memoryV4Injection.metadata, systemPromptChars:mergedSystemPrompt.length + (modeSystemText ? modeSystemText.length : 0), prefillPrefix:prefillPrefix, triggeredEntryNames:triggeredEntryNames, triggeredEntries:triggeredEntryDetails, injectedEntries:ctxResult && ctxResult.injectedEntries || []};
+    return {apiMessages:requestMessages, history:includedHistory, appendSlots:slotBase ? appendSlots : null, todoIndex:todoIndex, hasTodoBlock:!!todoText, transportTail:transportTail, memoryV4:memoryV4Injection && memoryV4Injection.metadata, systemPromptChars:mergedSystemPrompt.length + (modeSystemText ? modeSystemText.length : 0), prefillPrefix:prefillPrefix, triggeredEntryNames:triggeredEntryNames, triggeredEntries:triggeredEntryDetails, injectedEntries:ctxResult && ctxResult.injectedEntries || []};
   }
 
   function isDefaultSubChatTitle(t) {
@@ -11151,7 +11195,7 @@
     var opts = { subChatId: targetSubChatId, targetMessages: targetMessages, workflowTurn: turn,
       targetSubChat: targetSubChat, isFirstUserMessage: isFirstUserMessage,
       autoTitleTarget: autoTitleTarget, firstUserText: text || (attachments[0] && attachments[0].name) || '附件' };
-    if (turn?.fixed.length) await runWorkflowTurn(targetSession, opts, target, turn);
+    if (turn?.fixed.length || turn?.priority.length) await runWorkflowTurn(targetSession, opts, target, turn);
     else await requestAssistantReply(targetSession, opts);
   }
 
@@ -12106,15 +12150,9 @@
     if (canUseAgent() && agent.todoRules) modeSystemText = [modeSystemText, agent.todoRules].filter(Boolean).join('\n\n');
     var v4RecallDepth = 0;
     var v4ExtraRecallIds = [];
-    var assembled = assembleRequestContext(session, targetMessages, params, cutoffUserIndex, summarizedFloorCursor, preparedPreset, retrievalTriggers, retrievalBookId, targetSubChatId, autoTitleTarget, {extraRecallIds:opts.extraRecallIds, forbidFurtherRecall:opts.forbidFurtherRecall, modeSystemText:modeSystemText, inlineTodo:inlineTodo});
-    function injectWorkflow(input) {
-      var values = [opts.workflowContext, opts.workflowInstruction && '【本轮技能指令】\n' + opts.workflowInstruction].filter(Boolean);
-      if (values.length) input.splice(findRequestDepth1Index(input), 0, {role:'system', content:values.join('\n\n')});
-      if (agentToolProtocol && opts.workflowTurn?.priority.length) {
-        input.push({role:'system', content:'【本轮技能】请优先调用：' + opts.workflowTurn.priority.join('、') + '。'});
-      }
-    }
-    injectWorkflow(assembled.apiMessages);
+    var workflowSlots = (opts.workflowContext || []).slice();
+    if (opts.workflowInstruction) workflowSlots.push({position:'before_last_user', content:'【本轮技能指令】\n' + opts.workflowInstruction});
+    var assembled = assembleRequestContext(session, targetMessages, params, cutoffUserIndex, summarizedFloorCursor, preparedPreset, retrievalTriggers, retrievalBookId, targetSubChatId, autoTitleTarget, {workflowSlots:workflowSlots, extraRecallIds:opts.extraRecallIds, forbidFurtherRecall:opts.forbidFurtherRecall, modeSystemText:modeSystemText, inlineTodo:inlineTodo});
     // 以冻结子对话实际注入结果为启用凭证，普通对话和旧模式绝不进入拦截器。
     var v4RecallEnabled = !!assembled.memoryV4 && !!window.MyChatMemorySummary &&
       window.MyChatMemorySummary.isV4Mode(assembled.memoryV4.memoryMode);
@@ -12327,7 +12365,9 @@
         if (agent && agent.getTodoSystemBlock) {
           if (assembled.hasTodoBlock) wireMessages.splice(assembled.todoIndex, 1);
           var todoText = agent.getTodoSystemBlock(targetSubChat);
-          if (todoText) wireMessages.splice(findRequestDepth1Index(wireMessages), 0, {role:'system', content:todoText});
+          // 续写会追加新的用户指令；此时白板须跟随新指令，而非原始问题。
+          var boardIndex = assembled.hasTodoBlock && retryCount === 0 ? assembled.todoIndex : findRequestDepth1Index(wireMessages);
+          if (todoText) wireMessages.splice(boardIndex, 0, {role:'system', content:todoText});
         }
         if (assembled.transportTail) {
           var tailIndex = wireMessages.indexOf(assembled.transportTail);
@@ -12784,6 +12824,12 @@
                       task.approvalCard = null;
                       throw new Error(toolResult && toolResult.message || '工具执行失败');
                     }
+                    if (workflowSkill && toolResult.data?.blocks?.length) {
+                      var extraBlocks = toolResult.data.blocks;
+                      assembled.todoIndex = assembled.appendSlots(requestMessages, extraBlocks);
+                      workflowSlots.push(...extraBlocks);
+                      toolResult.data = { output: toolResult.data.output, injected: extraBlocks.length };
+                    }
                     if (fnName === 'update_todo_list' && agent.mountTodoCard) {
                       agent.mountTodoCard(task.isViewingTarget() ? bubble : null, targetSubChat, assistantMsg, responseMsg, true);
                     }
@@ -12865,8 +12911,7 @@
         // 排除本轮占位消息及后续楼层，绝不把哨兵回灌给主 AI。
         var v4History = targetMessages.slice(0, targetMessages.indexOf(assistantMsg));
         assembled = assembleRequestContext(session, v4History, params, cutoffUserIndex, summarizedFloorCursor, preparedPreset, retrievalTriggers, retrievalBookId, targetSubChatId, autoTitleTarget,
-          {extraRecallIds:v4ExtraRecallIds, forbidFurtherRecall:v4RecallDepth > 0, modeSystemText:modeSystemText, inlineTodo:inlineTodo});
-        injectWorkflow(assembled.apiMessages);
+          {workflowSlots:workflowSlots, extraRecallIds:v4ExtraRecallIds, forbidFurtherRecall:v4RecallDepth > 0, modeSystemText:modeSystemText, inlineTodo:inlineTodo});
         requestMessages = assembled.apiMessages.concat(agentMessages);
         originalRequestMessages = requestMessages.slice();
         prefillPrefix = assembled.prefillPrefix;

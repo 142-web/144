@@ -681,7 +681,15 @@
     }
   }
 
+  // 技能只读通道沿用原有虚拟文档权限，不向主模型暴露新工具或代理能力。
+  const workflowRead = Symbol('技能读取文档');
   async function executeTool(tool, args, context, approvedMcp) {
+    if (tool === workflowRead) {
+      if (!context?.owner || context.signal?.aborted || !['global', 'subchat'].includes(args?.scope) ||
+          typeof args.title !== 'string' || !args.title.trim()) return result('INVALID_ARGS', 'read_note');
+      const note = window.MyChatNoteStore.readNote(args.title, args.scope, context.owner);
+      return { ok: true, data: note?.content ?? '未找到文档' };
+    }
     // 技能名必须来自冻结的本轮工具表，并经主气泡确认。技能环境不含代理能力。
     if (typeof tool === 'string' && tool.startsWith('skill__')) {
       var workflow = context?.workflow;
@@ -1476,6 +1484,8 @@
   }
   window.MyChatAgent = Object.freeze({
     executeTool: executeTool,
+    readWorkflowNote: (args, context) => executeTool(workflowRead, args, context),
+    canSearchWorkspace: sub => !!(sub && sub === owner() && sub.workspacePath && bridgeToken && window.location.origin === desktopOrigin && (mode === 'Code' || mode === 'Ask')),
     execute: execute,
     canExportWorkspaceDocument: async function () { return (await executeTool(workspaceDocumentCheck)).ok === true; },
     exportWorkspaceDocument: function (path, content) { return executeTool(workspaceDocument, { path, content }); },
