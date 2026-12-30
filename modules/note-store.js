@@ -38,9 +38,9 @@
     return items(scope, owner()).sort((a, b) => b.updatedAt - a.updatedAt || a.title.localeCompare(b.title, 'zh-CN'));
   }
 
-  function readNote(title, scope = 'subchat') {
+  function readNote(title, scope = 'subchat', sub = owner()) {
     var name = titleOf(title);
-    return items(scope, owner()).find(note => note.title === name) || null;
+    return items(scope, sub).find(note => note.title === name) || null;
   }
 
   function persist(scope, sub, notes) {
@@ -48,11 +48,10 @@
     if (!(scope === 'global' ? host.saveGlobalNotes(notes) : host.saveSubChatNotes(sub, notes))) throw new Error('文档保存失败');
   }
 
-  function writeNote(title, content, mode, category, scope = 'subchat') {
+  function writeNote(title, content, mode, category, scope = 'subchat', sub = owner()) {
     var name = titleOf(title);
     if (mode !== 'replace' && mode !== 'append') throw new Error('写入方式无效');
     if (typeof content !== 'string' || (category !== undefined && typeof category !== 'string')) throw new Error('文档内容或分类无效');
-    var sub = owner();
     var notes = items(scope, sub);
     var index = notes.findIndex(note => note.title === name);
     var previous = notes[index];

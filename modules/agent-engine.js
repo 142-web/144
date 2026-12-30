@@ -318,7 +318,9 @@
   function getToolsSchema(targetMode, permissions, options) {
     var key = String(targetMode === undefined ? mode : targetMode || '').toLowerCase();
     var agentMode = key === 'ask' || key === 'code';
-    if (!agentMode) return [];
+    var workflowSchemas = options?.isSubtask !== true && window.MyChatWorkflows
+      ? window.MyChatWorkflows.getToolsSchema(options?.workflowTurn) : [];
+    if (!agentMode) return workflowSchemas;
     var isSubtask = !!(options && options.isSubtask === true);
     var todoEnabled = !isSubtask;
     var perms = normalizePermissions(permissions);
@@ -391,7 +393,7 @@
           context: { type: 'string', description: '传给子任务的必要背景信息摘要。' }
         }, ['goal']));
     }
-    return schemas.concat(mcpSchemas.map(function (schema) { return structuredClone(schema); }));
+    return schemas.concat(mcpSchemas.map(function (schema) { return structuredClone(schema); }), workflowSchemas);
   }
   function needsApproval(toolName, permissions) {
     if (toolName === TODO_TOOL) return false;
@@ -680,6 +682,15 @@
   }
 
   async function executeTool(tool, args, context, approvedMcp) {
+    // 技能名必须来自冻结的本轮工具表，并经主气泡确认。技能环境不含代理能力。
+    if (typeof tool === 'string' && tool.startsWith('skill__')) {
+      var workflow = context?.workflow;
+      if (approvedMcp !== tool || !workflow?.turn.tools.has(tool) || workflow.valid() === false || workflow.signal?.aborted) {
+        return { ok: false, message: '技能未获本轮授权' };
+      }
+      try { return { ok: true, data: await window.MyChatWorkflows.runTool(tool, args, workflow) }; }
+      catch (error) { return { ok: false, message: error.message || '技能执行失败' }; }
+    }
     if (tool === workspaceDocumentCheck || tool === workspaceDocument) return executeWorkspaceDocument(tool === workspaceDocumentCheck, args);
     if (documentTools.includes(tool)) return executeDocument(tool, args, context, approvedMcp);
     // 仅模块内部可发起固定根文件读取，不进入模型工具、步数或日志。
@@ -781,7 +792,8 @@
   }
 
   function execute(tool, args, context, approvedMcp) {
-    return tool === TODO_TOOL || documentTools.includes(tool) || allTools.includes(tool) || resolveMcpTool(tool)
+    return tool === TODO_TOOL || documentTools.includes(tool) || allTools.includes(tool) || resolveMcpTool(tool) ||
+      (typeof tool === 'string' && tool.startsWith('skill__'))
       ? executeTool(tool, args, context, approvedMcp) : result('UNKNOWN_TOOL', '');
   }
 
@@ -1286,6 +1298,7 @@
     });
     if (focus) tabs[index].focus();
     if (index === 3) void openMcpPanel();
+    if (index === 1) menu.workflowSettings?.renderMounts();
   }
   async function updateProxyStatus() {
     var status = menu.querySelector('#agent-options-status');
@@ -1317,7 +1330,7 @@
         '<header><h2 class="modal-title" id="agent-options-title">Agent 控制台</h2></header>' +
         '<div id="agent-options-status" role="status"></div>' +
         '<div class="agent-tabs" role="tablist" aria-label="控制台分类">' +
-        ['工作区与日志', '提示词与技能', '运行规则', 'MCP 服务器'].map(function (label, i) {
+        ['工作区与日志', '提示词与技能', '运行规则', 'MCP 服务器', '技能编辑'].map(function (label, i) {
           return '<button type="button" role="tab" id="agent-tab-' + i + '" aria-controls="agent-panel-' + i + '">' + label + '</button>';
         }).join('') + '</div>' +
         '<section id="agent-panel-0" role="tabpanel" aria-labelledby="agent-tab-0"><label for="agent-workspace-path">工作区路径</label>' +
@@ -1332,7 +1345,7 @@
         '<section id="agent-panel-1" role="tabpanel" aria-labelledby="agent-tab-1" hidden>' +
         '<label>Ask 模式提示词<textarea rows="4" data-agent-field="askPrompt"></textarea></label>' +
         '<label>Code 模式提示词<textarea rows="4" data-agent-field="codePrompt"></textarea></label>' +
-        '<div class="agent-console-row" id="agent-mount-actions"><span>挂载规则</span></div><div id="agent-mount-list"></div></section>' +
+        '<div class="agent-console-row" id="agent-mount-actions"><span>挂载规则</span></div><div id="agent-mount-list"></div><div id="agent-workflow-mounts"></div></section>' +
         '<section id="agent-panel-2" role="tabpanel" aria-labelledby="agent-tab-2" hidden>' +
         '<label class="agent-console-row">单轮工具步数<input type="number" min="1" max="50" step="1" data-agent-field="maxSteps"></label>' +
         '<label class="agent-console-row">连续报错阈值<input type="number" min="1" max="10" step="1" data-agent-field="maxConsecutiveErrors"></label>' +
@@ -1343,7 +1356,8 @@
         '<div class="agent-perm-hint" title=".mychat_profile/mcp-servers.json">配置与密钥仅存本机，不同步</div>' +
         '<label>MCP JSON<textarea id="agent-mcp-json" rows="7" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea></label>' +
         '<div class="agent-console-row"><button type="button" id="agent-mcp-save">保存并同步</button></div>' +
-        '<div id="agent-mcp-list" aria-live="polite"></div></section></div>';
+        '<div id="agent-mcp-list" aria-live="polite"></div></section>' +
+        '<section id="agent-panel-4" role="tabpanel" aria-labelledby="agent-tab-4" hidden></section></div>';
       menu.querySelector('#agent-mcp-save').onclick = saveMcpPanel;
       mcpEditor().oninput = function () { mcpDirty = true; };
       fillMcpEditor();
@@ -1393,7 +1407,8 @@
       menu.querySelectorAll('[role="tab"]').forEach(function (tab, i) {
         tab.onclick = function () { selectTab(i, false); };
         tab.onkeydown = function (event) {
-          var next = { ArrowLeft: (i + 3) % 4, ArrowRight: (i + 1) % 4, Home: 0, End: 3 }[event.key];
+          var tabCount = menu.querySelectorAll('[role="tab"]').length;
+          var next = { ArrowLeft: (i + tabCount - 1) % tabCount, ArrowRight: (i + 1) % tabCount, Home: 0, End: tabCount - 1 }[event.key];
           if (next !== undefined) { event.preventDefault(); selectTab(next, true); }
         };
       });
@@ -1403,6 +1418,11 @@
     }
     if (menu.open) return;
     menuOwner = owner();
+    if (!menu.workflowSettings && window.MyChatWorkflows) {
+      menu.workflowSettings = window.MyChatWorkflows.mountSettings(menu.querySelector('#agent-panel-4'),
+        menu.querySelector('#agent-workflow-mounts'), owner);
+    }
+    menu.workflowSettings?.reset();
     syncWorkspace();
     syncSubChatPermissions();
     renderMounts();

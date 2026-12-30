@@ -419,7 +419,7 @@
    * 本地是否已有真实聊天内容（至少一条消息）
    */
   function hasMeaningfulLocalData() {
-    return computeLocalDataStats().totalMessages > 0;
+    return computeLocalDataStats().totalMessages > 0 || deps.hasWorkflowData?.() === true;
   }
 
   // 子对话是完整数据源；顶层消息只是活跃分支镜像，不重复计数。
@@ -452,7 +452,7 @@
   function remoteHasMeaningfulData(payload) {
     if (!payload) return false;
     return computeCloudDataStats(payload).totalMessages > 0 ||
-      ['promptPresets', 'worldbooks', 'regexRules'].some(function (key) {
+      ['promptPresets', 'worldbooks', 'regexRules', 'workflows'].some(function (key) {
         return Array.isArray(payload[key]) && payload[key].length > 0;
       });
   }

@@ -7060,6 +7060,26 @@ body.dark-mode .agent-mode-capsule[data-mode="Code"] .agent-mode-switch { color:
 .agent-console .agent-mcp-card pre { max-height: 130px; overflow: auto; white-space: pre-wrap; }
 .agent-console .agent-mcp-card ul { padding-inline-start: 20px; margin-block: 4px; }
 .agent-console .agent-tabs { flex-wrap: wrap; }
+.agent-console #agent-panel-4:not([hidden]), #agent-workflow-mounts { display: grid; gap: 8px; min-width: 0; }
+#agent-workflow-mounts { margin-top: 12px; }
+.wf-card { display: grid; gap: 6px; min-width: 0; padding: 8px; border: 1px solid var(--border); border-radius: 8px; }
+.wf-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.wf-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wf-badge { flex: none; border: 1px solid var(--border); border-radius: 5px; padding: 1px 4px; font-size: 11px; color: var(--text-muted); }
+.wf-icon { flex: none; }
+.wf-icon:disabled { opacity: .35; }
+.wf-field { display: grid; gap: 3px; flex: 1; min-width: 0; font-size: 12px; }
+.agent-console .wf-field :is(input, select, textarea) { width: 100%; min-width: 0; box-sizing: border-box; }
+.wf-mount-picker, .wf-mention { width: 244px; max-width: calc(100vw - 24px); box-sizing: border-box; padding: 5px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); overflow-y: auto; }
+.wf-mount-picker { max-width: 100%; max-height: 190px; }
+.wf-mount-picker[hidden] { display: none; }
+.wf-mount-picker .wf-row { min-height: 30px; cursor: pointer; }
+.wf-mention { position: fixed; z-index: 46; box-shadow: 0 6px 22px #0003; }
+.wf-mention button { width: 100%; min-height: 34px; padding: 4px 6px; border: 0; border-radius: 5px; background: transparent; color: inherit; text-align: start; cursor: pointer; }
+.wf-mention button[aria-selected="true"] { background: color-mix(in srgb, var(--accent) 15%, transparent); }
+.wf-progress { display: flex; align-items: center; gap: 6px; padding-block: 4px; font-size: 12px; color: var(--text-muted); overflow-wrap: anywhere; }
+.wf-progress svg { flex: none; color: var(--accent); }
+.wf-placeholder { padding-inline: 12px; }
 .auto-retry-group button, .auto-retry-dialog button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 30px; border: 0; background: transparent; color: inherit; padding: 6px 9px; cursor: pointer; }
 .auto-retry-group button + button { border-left: 1px solid var(--border); }
 .auto-retry-group button:hover, .auto-retry-dialog button:hover { background: #8882; }

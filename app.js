@@ -29,7 +29,8 @@
   var PROVIDERS_KEY = 'mychat_providers';    // 多渠道数组（新版）
   var ACTIVE_TARGET_KEY = 'mychat_active_target'; // 当前选中的 { providerId, modelId }
   var SESSIONS_KEY = 'mychat_sessions';      // 全部会话（数组）
-  var STATE_STORAGE = { conferences: 'mychat_conferences', globalNotes: 'mychat_global_notes', agentConfig: 'mychat_agent_config', pinnedMessageIds: 'mychat_pinned_message_ids' }; // Agent 偏好与钉选仅本机
+  var STATE_STORAGE = { conferences: 'mychat_conferences', globalNotes: 'mychat_global_notes', agentConfig: 'mychat_agent_config', pinnedMessageIds: 'mychat_pinned_message_ids',
+    workflows: 'mychat_workflows_v1', workflowGlobalMounts: 'mychat_workflows_global_mounts' }; // Agent 偏好与钉选仅本机
   var CURRENT_ID_KEY = 'mychat_current_id';  // 当前选中会话的 id
   var LAST_MODIFIED_KEY = 'mychat_last_modified'; // 全局最后修改时间戳（毫秒）
   var LAST_SYNCED_CLOUD_STAMP_KEY = 'mychat_last_synced_cloud_stamp'; // 本设备云端一致性基准，不云同步
@@ -1232,6 +1233,17 @@
       return { sessions: added.length, presets: addedPresets.length, ids: added.map(function (s) { return s.id; }) };
     },
 
+    getWorkflowData: function (field) {
+      if (field !== 'workflows' && field !== 'workflowGlobalMounts') return [];
+      var list = readStorageValue(STATE_STORAGE[field]);
+      return Array.isArray(list) ? list : [];
+    },
+    saveWorkflowData: function (field, list) {
+      if ((field !== 'workflows' && field !== 'workflowGlobalMounts') || !Array.isArray(list) || applyingCloudData) return false;
+      if (!writeStorageValue(STATE_STORAGE[field], list)) return false;
+      if (!isBooting && isStartupSyncSettled) { touchLastModified(); scheduleCloudUpload(); }
+      return true;
+    },
     getGlobalNotes: function () {
       var list = readStorageValue(STATE_STORAGE.globalNotes);
       return Array.isArray(list) ? list : [];
@@ -1242,7 +1254,7 @@
       return true;
     },
     saveSubChatNotes: function (sub, list) {
-      if (!sub || this.getActiveSubChatForAgent() !== sub || !Array.isArray(list) || applyingCloudData) return false;
+      if (!sub || !sessions.some(function (session) { return session.subChats?.includes(sub); }) || !Array.isArray(list) || applyingCloudData) return false;
       var previous = sub.noteStore;
       sub.noteStore = { items: list };
       if (!writeStorageValue(SESSIONS_KEY, serializeSessions(true))) {
@@ -3361,6 +3373,7 @@
   function isCurrentActiveChannelGenerating() {
     var session = getCurrentSession();
     return !!session && (isChannelGenerating(session.id, getActiveSubChatId(session)) ||
+      pendingWorkflows.has(generationKey(session.id, getActiveSubChatId(session))) ||
       (pendingReplyPolicies && pendingReplyPolicies.has(generationKey(session.id, getActiveSubChatId(session)))));
   }
 
@@ -5987,6 +6000,8 @@
       bindRenderedMessage(row, session, msg);
     }
 
+    var workflowRun = pendingWorkflows.get(channel);
+    if (workflowRun) renderWorkflowProgress(workflowRun);
     if (!session || (rendered === 0 && renderedStartIndex === 0)) {
       els.chatArea.appendChild(createEmptyTip());
       return;
@@ -8741,6 +8756,7 @@
 
   function stopChannelGeneration(sessionId, subChatId) {
     var key = generationKey(sessionId, subChatId);
+    pendingWorkflows.get(key)?.controller.abort();
     var run = pendingReplyRuns.get(key);
     if (run) { run.cancelled = true; pendingReplyRuns.delete(key); }
     pendingReplyPolicies.delete(key);
@@ -11069,7 +11085,7 @@
     var targetSubChatId = getActiveSubChatId(targetSession);
     var targetMessages = getSubChatMessages(targetSession, targetSubChatId);
     if (!targetMessages || isChannelGenerating(session.id, targetSubChatId) ||
-        pendingReplyPolicies.has(generationKey(session.id, targetSubChatId))) return;
+        pendingReplyPolicies.has(generationKey(session.id, targetSubChatId)) || pendingWorkflows.has(generationKey(session.id, targetSubChatId))) return;
 
     var targetSubChat = session.subChats.find(function (sub) { return sub.id === targetSubChatId; });
     if (!targetSubChat) return;
@@ -11120,6 +11136,7 @@
     // 2. 先清空输入并绘制用户气泡，存盘让出首帧。
     session.updatedAt = Date.now();
     els.input.value = '';
+    window.MyChatWorkflows?.closeMention();
     autoGrowInput();
     renderMessages();
     forceScrollToBottom(); // 发送后强制回到底部并恢复自动跟随
@@ -11128,10 +11145,78 @@
     scheduleSave();
     // 自动总结由统一请求入口等待，禁止在此启动并行后台任务。
 
-    // 4. 请求并流式接收 AI 回复
-    await requestAssistantReply(targetSession, { subChatId: targetSubChatId, targetMessages: targetMessages,
+    // 技能配置只在用户显式发送时读取，自动重试复用本轮快照。
+    var workflows = window.MyChatWorkflows;
+    var turn = workflows?.prepareTurn(targetSubChat, text, targetMessages.filter(function (msg) { return msg.role === 'user'; }).length);
+    var opts = { subChatId: targetSubChatId, targetMessages: targetMessages, workflowTurn: turn,
       targetSubChat: targetSubChat, isFirstUserMessage: isFirstUserMessage,
-      autoTitleTarget: autoTitleTarget, firstUserText: text || (attachments[0] && attachments[0].name) || '附件' });
+      autoTitleTarget: autoTitleTarget, firstUserText: text || (attachments[0] && attachments[0].name) || '附件' };
+    if (turn?.fixed.length) await runWorkflowTurn(targetSession, opts, target, turn);
+    else await requestAssistantReply(targetSession, opts);
+  }
+
+  function renderWorkflowProgress(run) {
+    if (!els.chatArea || !isCurrentSession(run.session, run.sub.id)) return;
+    var index = run.message ? run.messages.indexOf(run.message) : -1;
+    var bubble = index >= 0 ? findMessageRow(index)?.querySelector('.bubble') : null;
+    if (bubble) run.placeholder?.remove();
+    else if (run.status) {
+      if (!run.placeholder) {
+        run.placeholder = document.createElement('div');
+        run.placeholder.className = 'msg msg-ai wf-placeholder';
+        run.placeholder.innerHTML = '<div class="bubble"></div>';
+      }
+      if (!run.placeholder.isConnected) els.chatArea.appendChild(run.placeholder);
+      bubble = run.placeholder.firstElementChild;
+    }
+    if (run.bubble && run.bubble !== bubble) window.MyChatWorkflows.mountProgress(run.bubble, '');
+    run.bubble = bubble;
+    window.MyChatWorkflows.mountProgress(bubble, run.status);
+  }
+
+  async function askWorkflowModel(defaultTarget, step, messages, tools, signal) {
+    var target = step.providerId && step.modelId ? MyChatBridge.resolveTarget(step.providerId, step.modelId) : defaultTarget;
+    if (!target || !isProviderAvailable(target.provider)) throw new Error('技能模型不可用');
+    var provider = target.provider;
+    if (provider.apiType === 'anthropic' || provider.apiType === 'gemini') throw new Error('技能循环需要兼容渠道');
+    if (!provider.apiKey && providerNeedsKey(provider)) throw new Error('请补全技能渠道密钥');
+    var body = { model: target.model.id, messages: messages, stream: false };
+    if (tools.length) body.tools = tools;
+    var request = window.MyChatProviders ? window.MyChatProviders.fetch.bind(null, provider) : fetch;
+    var response = await request(buildChatUrl(provider.baseUrl), { method: 'POST', signal: signal,
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (provider.apiKey || '') }, body: JSON.stringify(body) });
+    if (!response.ok) throw new Error('技能模型请求失败（' + response.status + '）');
+    var message = (await response.json())?.choices?.[0]?.message;
+    if (!message) throw new Error('技能模型未返回结果');
+    return message;
+  }
+
+  async function runWorkflowTurn(session, opts, target, turn) {
+    var key = generationKey(session.id, opts.subChatId);
+    var messages = opts.targetMessages, index = messages.length - 1, source = messages[index];
+    var run = { session: session, sub: opts.targetSubChat, messages: messages, controller: new AbortController(), status: '' };
+    var valid = function () { return pendingWorkflows.get(key) === run && getSession(session.id) === session &&
+      getSubChatMessages(session, opts.subChatId) === messages && messages[index] === source; };
+    pendingWorkflows.set(key, run);
+    syncStreamingUiState();
+    try {
+      await window.MyChatWorkflows.runFixedPipeline(turn, { sub: run.sub, valid: valid, signal: run.controller.signal,
+        ask: askWorkflowModel.bind(null, target), progress: function (status) { run.status = status; renderWorkflowProgress(run); },
+        reply: async function (context, instruction) {
+          var result = await requestAssistantReply(session, Object.assign({}, opts, { workflowRun: run, workflowContext: context,
+            workflowInstruction: instruction, frozenTarget: target, cutoffUserIndex: index }));
+          run.message = result.msg || run.message;
+          return result;
+        } });
+    } catch (error) {
+      if (!run.controller.signal.aborted && valid()) MyChatBridge.showToast(error.message || '技能执行失败');
+    } finally {
+      run.status = '';
+      window.MyChatWorkflows.mountProgress(run.bubble, '');
+      run.placeholder?.remove();
+      if (pendingWorkflows.get(key) === run) pendingWorkflows.delete(key);
+      syncStreamingUiState();
+    }
   }
 
   /**
@@ -11152,7 +11237,7 @@
     if (!session) return failure('SESSION_NOT_FOUND');
     var subChatId = getActiveSubChatId(session);
     if (activeGenerationMap.has(generationKey(session.id, subChatId)) ||
-        pendingReplyPolicies.has(generationKey(session.id, subChatId))) return failure('CHANNEL_BUSY');
+        pendingReplyPolicies.has(generationKey(session.id, subChatId)) || pendingWorkflows.has(generationKey(session.id, subChatId))) return failure('CHANNEL_BUSY');
     var messages = getSubChatMessages(session, subChatId);
     if (!messages) return failure('CHANNEL_NOT_FOUND');
     var cutoffUserIndex = -1;
@@ -11199,7 +11284,8 @@
     var subId = opts.subChatId || getActiveSubChatId(session);
     var messages = getSubChatMessages(session, subId);
     var key = generationKey(session.id, subId);
-    if (!messages || isChannelGenerating(session.id, subId) || pendingReplyPolicies.has(key)) {
+    if (!messages || isChannelGenerating(session.id, subId) || pendingReplyPolicies.has(key) ||
+        (pendingWorkflows.has(key) && pendingWorkflows.get(key) !== opts.workflowRun)) {
       return { error: 'CHANNEL_BUSY', content: '', msg: null, aborted: true };
     }
     if (typeof opts.cutoffUserIndex !== 'number') {
@@ -11214,12 +11300,14 @@
     var policy = runPipeline('replyPolicy', {}, { session: session, subChatId: subId, key: key });
     var attempt = async function (signal, previous) {
       if (lastResult.agentPaused) return;
-      if (run.cancelled || getSession(session.id) !== session || getSubChatMessages(session, subId) !== messages ||
+      if (run.cancelled || opts.workflowRun?.controller.signal.aborted || getSession(session.id) !== session || getSubChatMessages(session, subId) !== messages ||
           (sourceUser && messages[opts.cutoffUserIndex] !== sourceUser)) {
         lastResult = { error: 'GENERATION_CANCELLED', content: '', msg: null, aborted: true };
         return;
       }
-      var next = Object.assign({}, opts, { subChatId: subId, targetMessages: messages, signal: signal });
+      var workflowSignal = opts.workflowRun?.controller.signal;
+      var next = Object.assign({}, opts, { subChatId: subId, targetMessages: messages,
+        signal: workflowSignal && signal ? AbortSignal.any([workflowSignal, signal]) : (workflowSignal || signal) });
       if (previous && previous.msg) {
         var index = messages.indexOf(previous.msg);
         if (index >= 0) { next.reuseIndex = index; next.swipeBranch = false; }
@@ -11249,6 +11337,7 @@
     }
   }
 
+  var pendingWorkflows = new Map();
   var pendingReplyPolicies = new Set();
   var pendingReplyRuns = new Map();
 
@@ -11927,7 +12016,7 @@
     }
 
     // 请求前锁定当前渠道与模型，避免流式过程中用户切换导致参数错乱
-    var target = resolveActiveTarget();
+    var target = opts.frozenTarget || resolveActiveTarget();
     if (!target) {
       void window.showAppAlert('请先配置渠道与模型');
       return { error: '请先配置渠道与模型', content: '', msg: null, aborted: false };
@@ -12018,6 +12107,14 @@
     var v4RecallDepth = 0;
     var v4ExtraRecallIds = [];
     var assembled = assembleRequestContext(session, targetMessages, params, cutoffUserIndex, summarizedFloorCursor, preparedPreset, retrievalTriggers, retrievalBookId, targetSubChatId, autoTitleTarget, {extraRecallIds:opts.extraRecallIds, forbidFurtherRecall:opts.forbidFurtherRecall, modeSystemText:modeSystemText, inlineTodo:inlineTodo});
+    function injectWorkflow(input) {
+      var values = [opts.workflowContext, opts.workflowInstruction && '【本轮技能指令】\n' + opts.workflowInstruction].filter(Boolean);
+      if (values.length) input.splice(findRequestDepth1Index(input), 0, {role:'system', content:values.join('\n\n')});
+      if (agentToolProtocol && opts.workflowTurn?.priority.length) {
+        input.push({role:'system', content:'【本轮技能】请优先调用：' + opts.workflowTurn.priority.join('、') + '。'});
+      }
+    }
+    injectWorkflow(assembled.apiMessages);
     // 以冻结子对话实际注入结果为启用凭证，普通对话和旧模式绝不进入拦截器。
     var v4RecallEnabled = !!assembled.memoryV4 && !!window.MyChatMemorySummary &&
       window.MyChatMemorySummary.isV4Mode(assembled.memoryV4.memoryMode);
@@ -12108,6 +12205,7 @@
       targetMessages.splice(insertAt, 0, assistantMsg);
     }
 
+    if (opts.workflowRun) opts.workflowRun.message = assistantMsg;
     if (!assistantMsg.id) assistantMsg.id = 'msg_' + Date.now() + '_' + Math.random().toString(36).slice(2, 10);
     task.assistantMsg = assistantMsg;
     task.assistantMsgId = assistantMsg.id;
@@ -12248,8 +12346,11 @@
             });
         }
         var body = { model: activeModel.id, messages: wireMessages, stream: isStreamMode };
-        var tools = canUseAgent() && !agentForceSummary && retryCount === 0
-          ? agent.getToolsSchema(agentMode, agent.getPermissions(agentContext.owner), {isSubtask:false}) : [];
+        var tools = [];
+        if (agent && agentToolProtocol && !agentForceSummary && retryCount === 0) {
+          tools = canUseAgent() ? agent.getToolsSchema(agentMode, agent.getPermissions(agentContext.owner), {isSubtask:false, workflowTurn:opts.workflowTurn})
+            : agent.getToolsSchema('Normal', null, {isSubtask:false, workflowTurn:opts.workflowTurn});
+        }
         roundToolNames = new Set(tools.map(function (tool) { return tool.function.name; }));
         roundOffersTools = roundToolNames.size > 0;
         if (roundOffersTools) {
@@ -12576,7 +12677,7 @@
           reasoning = roundBaseReasoning;
           if (roundError) throw roundError;
           if (!validCalls) throw new Error('工具调用格式无效');
-          if (!roundOffersTools || !canUseAgent()) throw new Error('当前请求不允许调用工具');
+          if (!roundOffersTools) throw new Error('当前请求不允许调用工具');
           if (debug && traceId) {
             debug.finish(traceId, {status:'success', response:{rawText:roundRawText, wireText:debugRawText,
               parsedData:{content:roundRawText, tool_calls:roundToolCalls}, httpStatus:res.status, validationResult:{valid:true}}});
@@ -12596,13 +12697,14 @@
           for (var tc of roundToolCalls) {
             if (task.controller.signal.aborted) throw new Error('请求已中止');
             var fnName = tc.function.name;
+            var workflowSkill = opts.workflowTurn?.tools.get(fnName);
             var mcpTool = agent.resolveMcpTool?.(fnName);
             var approvedMcp = null;
             var resultString = '已达步数上限，未执行';
             var approvalCard = null;
             var subtaskResult = null;
             if (agentStepCount < agentStepLimit) {
-              if (!canUseAgent()) throw new Error('工具上下文已变更');
+              if (!workflowSkill && !canUseAgent()) throw new Error('工具上下文已变更');
               agentStepCount++;
               try {
                 if (!roundToolNames.has(fnName)) throw new Error('工具未在本轮开启');
@@ -12610,7 +12712,7 @@
                 try { parsedArgs = JSON.parse(tc.function.arguments); }
                 catch (_) { throw new Error('工具参数不是有效的 JSON'); }
                 if (!parsedArgs || typeof parsedArgs !== 'object' || Array.isArray(parsedArgs)) throw new Error('工具参数必须是对象');
-                var currentPerms = typeof agent.getPermissions === 'function' ? agent.getPermissions(agentContext.owner) : null;
+                var currentPerms = agentContext && typeof agent.getPermissions === 'function' ? agent.getPermissions(agentContext.owner) : null;
                 var isDelegate = fnName === 'delegate_subtask';
                 var subtaskArgs = null;
                 if (isDelegate) {
@@ -12621,7 +12723,8 @@
                 var needConfirm = typeof agent.needsApproval === 'function' ? agent.needsApproval(fnName, currentPerms) : true;
                 var userRejected = false;
                 if (needConfirm) {
-                  var actionMeta = typeof agent.getActionMeta === 'function'
+                  var actionMeta = workflowSkill ? { tool: 'workflow', label: '运行技能', summary: workflowSkill.title, detail: workflowSkill.description }
+                    : typeof agent.getActionMeta === 'function'
                     ? agent.getActionMeta(fnName, parsedArgs)
                     : { tool: fnName, label: fnName, summary: '', detail: tc.function.arguments };
                   task.latestRender = { content: '等待确认操作…' };
@@ -12671,7 +12774,11 @@
                       consecutiveToolErrors++;
                     }
                   } else {
-                    var toolResult = await agent.execute(fnName, parsedArgs, agentContext, approvedMcp);
+                    var workflowContext = workflowSkill ? { workflow: { turn: opts.workflowTurn, sub: targetSubChat,
+                      ask: askWorkflowModel.bind(null, target), signal: task.controller.signal,
+                      valid: function () { return getSession(session.id) === session && getSubChatMessages(session, targetSubChatId) === targetMessages &&
+                        targetMessages.indexOf(assistantMsg) !== -1; } } } : agentContext;
+                    var toolResult = await agent.execute(fnName, parsedArgs, workflowContext, approvedMcp);
                     if (!toolResult || !toolResult.ok) {
                       if (approvalCard) updateAgentApprovalCard(approvalCard, 'error', '失败');
                       task.approvalCard = null;
@@ -12697,7 +12804,7 @@
                 resultString = mcpTool ? JSON.stringify({ ok: false, error: errorText }) : '工具错误：' + errorText;
               }
               if (task.controller.signal.aborted) throw new Error('请求已中止');
-              if (!canUseAgent()) throw new Error('工具上下文已变更');
+              if (!workflowSkill && !canUseAgent()) throw new Error('工具上下文已变更');
               var preview = function (text, limit) { return text.length > limit ? text.slice(0, limit) + '…' : text; };
               toolTraceRecords.push({name:preview(fnName, 64), args:preview(tc.function.arguments, 640), result:preview(resultString, 1600)});
               var toolTrace = summarizeToolCall(tc, mcpTool);
@@ -12759,6 +12866,7 @@
         var v4History = targetMessages.slice(0, targetMessages.indexOf(assistantMsg));
         assembled = assembleRequestContext(session, v4History, params, cutoffUserIndex, summarizedFloorCursor, preparedPreset, retrievalTriggers, retrievalBookId, targetSubChatId, autoTitleTarget,
           {extraRecallIds:v4ExtraRecallIds, forbidFurtherRecall:v4RecallDepth > 0, modeSystemText:modeSystemText, inlineTodo:inlineTodo});
+        injectWorkflow(assembled.apiMessages);
         requestMessages = assembled.apiMessages.concat(agentMessages);
         originalRequestMessages = requestMessages.slice();
         prefillPrefix = assembled.prefillPrefix;
@@ -13570,7 +13678,8 @@
     getIsBooting: function () { return isBooting; },
     setApplyingCloudData: function (value) { applyingCloudData = value; },
     setIsStartupSyncSettled: function (value) { isStartupSyncSettled = value; },
-    getActiveGenerationCount: function () { return activeGenerationMap.size; },
+    getActiveGenerationCount: function () { return activeGenerationMap.size + pendingWorkflows.size; },
+    hasWorkflowData: function () { return MyChatBridge.getWorkflowData('workflows').length > 0; },
     buildCloudPayload: buildCloudPayload,
     applyCloudData: applyCloudData,
     collectRestoreStats: collectRestoreStats,
@@ -13633,6 +13742,8 @@
       globalTavernVars: MyChatBridge.getGlobalTavernVars(),
       conferences: MyChatBridge.getConferences(),
       globalNotes: MyChatBridge.getGlobalNotes(),
+      workflows: MyChatBridge.getWorkflowData('workflows'),
+      workflowGlobalMounts: MyChatBridge.getWorkflowData('workflowGlobalMounts'),
       // 渠道与模型配置（含名称、接口地址、API Key、别名与三档单价）
       providers: providers,
       // 当前选中的渠道与模型
@@ -13715,7 +13826,7 @@
       LAST_MODIFIED_KEY, THEME_KEY, VIEW_KEY, CHAT_PARAMS_KEY, PROMPT_PRESETS_KEY,
       REGEX_RULES_KEY, WORLDBOOKS_KEY, VOCAB_RULES_KEY, QUICK_REPLIES_KEY,
       GLOBAL_TAVERN_VARS_KEY, AUTO_RETRY_KEY, IMAGE_GEN_CONFIG_KEY, CLOUD_HISTORY_CONFIG_KEY, CLOUD_MIRROR_KEY,
-      STATE_STORAGE.conferences, STATE_STORAGE.globalNotes];
+      STATE_STORAGE.conferences, STATE_STORAGE.globalNotes, STATE_STORAGE.workflows, STATE_STORAGE.workflowGlobalMounts];
     var storage = {};
     keys.forEach(function (key) { storage[key] = localStorage.getItem(key); });
     return { storage: storage, cache: new Map(storageCache), memory: JSON.parse(JSON.stringify({config: config,
@@ -13799,7 +13910,7 @@
     var source = options.source === undefined ? 'cloud' : options.source;
     if (source !== 'local' && source !== 'cloud') throw new Error('恢复来源无效');
     if (!payload || !Array.isArray(payload.sessions)) throw new Error('恢复数据缺少会话数组');
-    if (activeGenerationMap.size > 0) throw new Error('请等待回复结束');
+    if (activeGenerationMap.size > 0 || pendingWorkflows.size) throw new Error('请等待回复结束');
     var snapshot = createStorageSnapshot();
     // 不修改调用方的备份对象；规范化与记忆迁移只作用于本轮恢复副本。
     payload = JSON.parse(JSON.stringify(payload));
@@ -13894,6 +14005,13 @@
       if (!Array.isArray(payload.conferences)) throw new Error('会议数据必须为数组');
       requireStorageWrite(writeStorageValue(STATE_STORAGE.conferences, payload.conferences));
     }
+    ['workflows', 'workflowGlobalMounts'].forEach(function (field) {
+      if (!Object.hasOwn(payload, field)) return;
+      if (!Array.isArray(payload[field])) throw new Error('技能配置必须为数组');
+      var workflows = window.MyChatWorkflows;
+      var list = workflows ? (field === 'workflows' ? workflows.normalizeLibrary(payload[field]) : workflows.mountIds(payload[field])) : payload[field];
+      requireStorageWrite(writeStorageValue(STATE_STORAGE[field], list));
+    });
     if (Object.prototype.hasOwnProperty.call(payload, 'globalNotes')) {
       if (!Array.isArray(payload.globalNotes)) throw new Error('共享文档必须为数组');
       requireStorageWrite(writeStorageValue(STATE_STORAGE.globalNotes, payload.globalNotes));
@@ -14683,12 +14801,14 @@
 
     // 输入框：自动增高 + 回车发送
     if (els.input) {
-      els.input.addEventListener('input', function () {
+      els.input.addEventListener('input', function (event) {
         autoGrowInput();
         saveInputDraft();
+        if (!event.isComposing) window.MyChatWorkflows?.mentionInput(els.input);
       });
 
       els.input.addEventListener('keydown', function (e) {
+        if (window.MyChatWorkflows?.mentionKey(e)) return;
         if (e.key !== 'Enter') return;
         // 中文输入法选词时的回车不触发发送
         if (e.isComposing || e.keyCode === 229) return;
