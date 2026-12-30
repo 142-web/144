@@ -10825,8 +10825,11 @@
     var v4Module = window.MyChatMemorySummary || memoryModule;
     var v4Mode = owner && owner.memoryData && owner.memoryData.memoryState && owner.memoryData.memoryState.mode ||
       owner && owner.memoryMeta && owner.memoryMeta.memoryMode || owner && owner.memoryData && owner.memoryData.memoryMode;
-    if (v4Module && typeof v4Module.isV4Mode === 'function' && v4Module.isV4Mode(v4Mode) && memorySummaryEnabled) {
-      var v4Injection = v4Module.getMemoryV4Injection(macroSession, owner, Object.assign({}, options || {}, {recentMessages:source}));
+    // 5.0 仅借用双段位置，不提供 4.0 通道 2 的 metadata。
+    var useV5 = v4Module && typeof v4Module.isV5Mode === 'function' && v4Module.isV5Mode(v4Mode);
+    if (memorySummaryEnabled && (useV5 || (v4Module && typeof v4Module.isV4Mode === 'function' && v4Module.isV4Mode(v4Mode)))) {
+      var v4Injection = useV5 ? v4Module.getMemoryV5Injection(owner) :
+        v4Module.getMemoryV4Injection(macroSession, owner, Object.assign({}, options || {}, {recentMessages:source}));
       if (v4Injection) {
         if (!(options && options.deferV4Injection) && v4Injection.frontSystemText) result.unshift({role:'system', content:v4Injection.frontSystemText});
         if (!(options && options.deferV4Injection) && v4Injection.depth1Text) {
