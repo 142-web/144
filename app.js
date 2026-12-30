@@ -29,7 +29,7 @@
   var PROVIDERS_KEY = 'mychat_providers';    // 多渠道数组（新版）
   var ACTIVE_TARGET_KEY = 'mychat_active_target'; // 当前选中的 { providerId, modelId }
   var SESSIONS_KEY = 'mychat_sessions';      // 全部会话（数组）
-  var STATE_STORAGE = { conferences: 'mychat_conferences', agentConfig: 'mychat_agent_config', pinnedMessageIds: 'mychat_pinned_message_ids' }; // Agent 偏好与钉选仅本机
+  var STATE_STORAGE = { conferences: 'mychat_conferences', globalNotes: 'mychat_global_notes', agentConfig: 'mychat_agent_config', pinnedMessageIds: 'mychat_pinned_message_ids' }; // Agent 偏好与钉选仅本机
   var CURRENT_ID_KEY = 'mychat_current_id';  // 当前选中会话的 id
   var LAST_MODIFIED_KEY = 'mychat_last_modified'; // 全局最后修改时间戳（毫秒）
   var LAST_SYNCED_CLOUD_STAMP_KEY = 'mychat_last_synced_cloud_stamp'; // 本设备云端一致性基准，不云同步
@@ -1232,6 +1232,27 @@
       return { sessions: added.length, presets: addedPresets.length, ids: added.map(function (s) { return s.id; }) };
     },
 
+    getGlobalNotes: function () {
+      var list = readStorageValue(STATE_STORAGE.globalNotes);
+      return Array.isArray(list) ? list : [];
+    },
+    saveGlobalNotes: function (list) {
+      if (!Array.isArray(list) || applyingCloudData || !writeStorageValue(STATE_STORAGE.globalNotes, list)) return false;
+      if (!isBooting && isStartupSyncSettled) { touchLastModified(); scheduleCloudUpload(); }
+      return true;
+    },
+    saveSubChatNotes: function (sub, list) {
+      if (!sub || this.getActiveSubChatForAgent() !== sub || !Array.isArray(list) || applyingCloudData) return false;
+      var previous = sub.noteStore;
+      sub.noteStore = { items: list };
+      if (!writeStorageValue(SESSIONS_KEY, serializeSessions(true))) {
+        if (previous === undefined) delete sub.noteStore;
+        else sub.noteStore = previous;
+        return false;
+      }
+      if (!isBooting && isStartupSyncSettled) { touchLastModified(); scheduleCloudUpload(); }
+      return true;
+    },
     // 会议模块只经桥接读写，不共享宿主私有状态。
     getConferences: function () {
       var list = readStorageValue(STATE_STORAGE.conferences);
@@ -3379,10 +3400,10 @@
   /**
    * 把所有会话与当前选中 ID 写入 localStorage
    */
-  function serializeSessions() {
+  function serializeSessions(skipMemoryCompaction) {
     return sessions.map(function (session) {
       if (session.subChats && session.subChats.length) syncActiveSubMessages(session, false);
-      (session.subChats && session.subChats.length ? session.subChats : [session]).forEach(function (owner) {
+      if (skipMemoryCompaction !== true) (session.subChats && session.subChats.length ? session.subChats : [session]).forEach(function (owner) {
         if (owner.memoryData && window.MemorySummaryModule && typeof window.MemorySummaryModule.compactMemorySnapshots === 'function') window.MemorySummaryModule.compactMemorySnapshots(owner.memoryData);
       });
       var hasSubChats = Array.isArray(session.subChats) && session.subChats.length > 0;
@@ -5277,14 +5298,16 @@
    * 轻量操作反馈提示（纯文字，不用彩色 Emoji）
    */
   var toastTimer = null;
-  function showToast(text) {
+  function showToast(text, container) {
     var node = document.getElementById('mychat-toast');
     if (!node) {
       node = document.createElement('div');
       node.id = 'mychat-toast';
       node.className = 'mychat-toast';
-      document.body.appendChild(node);
     }
+    // 原生模态位于顶层，模态内的反馈复用同一个提示节点。
+    var toastParent = container && container.open ? container : document.body;
+    if (node.parentNode !== toastParent) toastParent.appendChild(node);
     node.textContent = text;
     node.classList.add('show');
     if (toastTimer) clearTimeout(toastTimer);
@@ -6062,6 +6085,10 @@
       case 'read_file': return ['读取', 'M4 2h5l3 3v9H4zM6 8h4m-4 3h4'];
       case 'list_files': return ['列目录', 'M2 4h5l2 2h5v7H2z'];
       case 'write_file': return ['写入', 'm3 10 7-7 3 3-7 7H3z'];
+      case 'list_notes': return ['查看文档列表', 'M3 3h10M3 8h10M3 13h10'];
+      case 'read_note': return ['读取文档内容', 'M4 2h5l3 3v9H4zM6 8h4m-4 3h4'];
+      case 'write_note': return ['写入或追加文档', 'm3 10 7-7 3 3-7 7H3z'];
+      case 'delete_note': return ['删除文档', 'M3 4h10M6 4V2h4v2M4 4l1 10h6l1-10'];
       case 'replace_in_file': return ['替换', 'M2 5h11l-3-3m4 9H3l3 3'];
       case 'run_command': return ['执行命令', 'm3 4 4 4-4 4m5 0h5'];
       case 'delegate_subtask': return ['派发子任务', 'M4 2v11m0-5h8m-3-3 3 3-3 3'];
@@ -6085,6 +6112,7 @@
     if (args && typeof args === 'object') {
       if (name === 'search_files') target = '工作区';
       else if (name === 'list_files') target = args.dirPath || '.';
+      else if (/^(?:list_notes|read_note|write_note|delete_note)$/.test(name)) target = typeof args.title === 'string' ? args.title : (args.scope === 'global' ? '全局共享' : '当前对话');
       else if (name === 'delegate_subtask') target = args.mode === 'code' ? 'Code' : 'Ask';
       else target = args.filePath || args.path;
     }
@@ -10831,6 +10859,7 @@
     // 先按原模块顺序赋值，再展开预设和历史读取，禁止按角色分组后重复执行赋值。
     var pinned = collectPinnedReferences(session, targetMessages || [], cutoffUserIndex);
     var todoOwner = (session.subChats || []).find(function (sub) { return sub.id === targetSubChatId; });
+    var documentsText = window.MyChatNoteStore?.getAlwaysInjectBlock(todoOwner) || '';
     var todoAgent = window.MyChatAgent;
     var todoText = todoAgent && todoAgent.getTodoSystemBlock ? todoAgent.getTodoSystemBlock(todoOwner) : '';
     var requestMessages = buildApiMessages(
@@ -11017,6 +11046,7 @@
       }
     }
     if (pinned.text) requestMessages.splice(v4MainIndex + 1, 0, {role:'system', content:pinned.text});
+    if (documentsText) requestMessages.splice(findRequestDepth1Index(requestMessages), 0, {role:'system', content:documentsText});
     // 动态白板排在已有 depth=1 注入之后，不改变稳定的请求前缀。
     var todoIndex = todoText ? findRequestDepth1Index(requestMessages) : -1;
     if (todoText) requestMessages.splice(todoIndex, 0, {role:'system', content:todoText});
@@ -11797,7 +11827,7 @@
                     updateAgentApprovalCard(toolCard, 'rejected', '已拒绝');
                   }
                 } else {
-                  approvedMcp = mcpTool;
+                  approvedMcp = mcpTool || fnName;
                   setProgress('子任务执行中（第 ' + steps + ' 步）...');
                 }
               }
@@ -12611,7 +12641,7 @@
                     task.approvalCard = null;
                     resultString = JSON.stringify({ ok: false, rejected: true, error: '用户拒绝了本次操作' });
                   } else {
-                    approvedMcp = mcpTool;
+                    approvedMcp = mcpTool || fnName;
                   }
                 }
                 if (!userRejected) {
@@ -13602,6 +13632,7 @@
       sessions: serializeSessions(),
       globalTavernVars: MyChatBridge.getGlobalTavernVars(),
       conferences: MyChatBridge.getConferences(),
+      globalNotes: MyChatBridge.getGlobalNotes(),
       // 渠道与模型配置（含名称、接口地址、API Key、别名与三档单价）
       providers: providers,
       // 当前选中的渠道与模型
@@ -13684,7 +13715,7 @@
       LAST_MODIFIED_KEY, THEME_KEY, VIEW_KEY, CHAT_PARAMS_KEY, PROMPT_PRESETS_KEY,
       REGEX_RULES_KEY, WORLDBOOKS_KEY, VOCAB_RULES_KEY, QUICK_REPLIES_KEY,
       GLOBAL_TAVERN_VARS_KEY, AUTO_RETRY_KEY, IMAGE_GEN_CONFIG_KEY, CLOUD_HISTORY_CONFIG_KEY, CLOUD_MIRROR_KEY,
-      STATE_STORAGE.conferences];
+      STATE_STORAGE.conferences, STATE_STORAGE.globalNotes];
     var storage = {};
     keys.forEach(function (key) { storage[key] = localStorage.getItem(key); });
     return { storage: storage, cache: new Map(storageCache), memory: JSON.parse(JSON.stringify({config: config,
@@ -13862,6 +13893,10 @@
     if (Object.prototype.hasOwnProperty.call(payload, 'conferences')) {
       if (!Array.isArray(payload.conferences)) throw new Error('会议数据必须为数组');
       requireStorageWrite(writeStorageValue(STATE_STORAGE.conferences, payload.conferences));
+    }
+    if (Object.prototype.hasOwnProperty.call(payload, 'globalNotes')) {
+      if (!Array.isArray(payload.globalNotes)) throw new Error('共享文档必须为数组');
+      requireStorageWrite(writeStorageValue(STATE_STORAGE.globalNotes, payload.globalNotes));
     }
     if (payload.cloudHistoryConfig && typeof payload.cloudHistoryConfig === 'object') {
       requireStorageWrite(writeStorageValue(CLOUD_HISTORY_CONFIG_KEY, normalizeCloudHistoryConfig(payload.cloudHistoryConfig)));
@@ -15546,6 +15581,7 @@
         var tool = item.getAttribute('data-tool');
         closeInputToolbox();
         if (tool === 'subchats') openSubChatModal();
+        if (tool === 'notes') window.MyChatNoteStore?.openModal();
       });
     }
 
