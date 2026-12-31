@@ -495,9 +495,16 @@
       if (!a.id || !validV5Id(a.id) || seen.has(a.id)) throw new Error('主题编号错误或重复');
       seen.add(a.id);
       if (action === 'DELETE' && count === 2 && match[2] === undefined) ops.push({action,id:a.id});
-      else if (action === 'UPSERT' && count === 6 && a.title && a.title.trim() && v5Categories.includes(a.category) &&
-          a.summary && a.summary.trim() && Array.from(a.summary).length <= 30 && /^#[^#\s]+(?: #[^#\s]+)*$/.test(a.keywords || '') && content) {
-        ops.push({action,id:a.id,title:a.title,category:a.category,summary:a.summary,keywords:v5Keywords(a.keywords),content});
+      else if (action === 'UPSERT') {
+        if (!a.title || !a.title.trim()) throw new Error('缺少主题标题');
+        if (!a.summary || !a.summary.trim()) throw new Error('缺少主题摘要');
+        if (Array.from(a.summary.trim()).length > 120) throw new Error('摘要超过120字');
+        if (!v5Categories.includes(a.category)) throw new Error('分类不在允许列表');
+        const keywords = v5Keywords(a.keywords);
+        if (!keywords.length) throw new Error('缺少有效关键词');
+        if (!content) throw new Error('主题正文为空');
+        if (count !== 6) throw new Error('主题包含多余属性');
+        ops.push({action,id:a.id,title:a.title,category:a.category,summary:a.summary,keywords,content});
       } else throw new Error('主题操作或正文不完整');
     }
     return {focus,globalRules,ops};
