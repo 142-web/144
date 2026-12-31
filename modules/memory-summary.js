@@ -476,7 +476,8 @@
     const blocks = /^<focus>([\s\S]*?)<\/focus>\s*<global_rules>([\s\S]*?)<\/global_rules>\s*<entity_ops>([\s\S]*?)<\/entity_ops>$/.exec(xml);
     if (!blocks || /<\//.test(blocks[1] + blocks[2])) throw new Error('焦点或红线格式错误');
     const focus = blocks[1].trim(), globalRules = blocks[2].trim(), body = blocks[3].trim();
-    if (Array.from(focus).length > 150 || Array.from(globalRules).length > 600) throw new Error('焦点或红线超长');
+    // 焦点 400 字、红线 600 字仅为提示词软上限。
+    if (Array.from(globalRules).length > 1500) throw new Error('全局红线超过1500字');
     const ops = [], seen = new Set();
     if (/^<op\s+action="NONE"\s*\/>$/.test(body)) return {focus,globalRules,ops};
     if (!body) throw new Error('缺少主题操作');
