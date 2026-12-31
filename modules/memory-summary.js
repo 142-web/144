@@ -458,9 +458,14 @@
   function v5Keywords(text) {
     return Array.from(new Set(String(text || '').split(/[\s,#，、]+/).filter(Boolean).map(word => '#' + word)));
   }
+  // 只遮蔽合法块起始标签内的锚点；保持 UTF-16 偏移，外层闭合检查不会误读示例代码。
+  function maskV5Anchors(text) {
+    return text.replace(/(<(?:edit|before|after|remove)\s+(?:ref="B[1-9]\d*"\s+)?anchor=")([^"\r\n]*)(")/g,
+      (_,prefix,value,quote)=>prefix+' '.repeat(value.length)+quote);
+  }
   function v5Xml(rawText) {
     const parts = /^<thinking>([\s\S]*?)<\/thinking>\s*([\s\S]+)$/.exec(String(rawText || '').trim());
-    if (!parts || /<\/?thinking>/.test(parts[2])) throw new Error('思考标签格式错误');
+    if (!parts || /<\/?thinking>/.test(maskV5Anchors(parts[2]))) throw new Error('思考标签格式错误');
     return {xml:parts[2], reason:parts[1].trim()};
   }
   function v5Attrs(source) {
@@ -480,7 +485,7 @@
 <remove ref="B2" anchor="后续规划" />
 <before ref="B3" anchor="技术约束">前插新行</before>
 <after ref="B4" anchor="默认设置">后插新行</after>
-ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一次限制：同一编号最多一次 edit，可同时 before 和 after；同侧多次插入按输出顺序排列，禁止重复插入相同内容。remove 必须单独使用，不得与同编号其他操作组合。所有锚点均取自改写前的原行。anchor 逐字复制该行有辨识度的连续短原文（2至64字，不含英文双引号或尖括号）。保留该行其他有效内容与缩进。不同位置分开操作，迁出后别漏删旧规划。不可混用旧格式，不得写回临时行标记。`;
+ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一次限制：同一编号最多一次 edit，可同时 before 和 after；同侧多次插入按输出顺序排列，禁止重复插入相同内容。remove 必须单独使用，不得与同编号其他操作组合。每条操作都从输入原行取 anchor；同块插入建议复用 edit 的原锚点，不得引用刚生成的文字。锚点可含尖括号及代码标签，优先逐字复制有辨识度的连续短原文（2至64字，不含英文双引号或换行）。保留该行其他有效内容与缩进。不同位置分开操作，迁出后别漏删旧规划。不可混用旧格式，不得写回临时行标记。`;
 
   function buildV5BlockRequest(prompt, entities, ids) {
     const blocks = new Map();
@@ -499,10 +504,10 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
 
   function parseV5BlockEdits(content, id) {
     const edits = [];
-    const pattern = /<(edit|before|after|remove)((?:\s+[a-z_]+="[^"\r\n<>]*")+)\s*(?:\/>|>([\s\S]*?)<\/\1>)\s*/y;
+    const pattern = /<(edit|before|after|remove)((?:\s+(?:ref="B[1-9]\d*"|anchor="[^"\r\n]*"))+)\s*(?:\/>|>([\s\S]*?)<\/\1>)\s*/y;
     while (pattern.lastIndex < content.length) {
       const m = pattern.exec(content);
-      if (!m) throw new Error(`文档 [${id}] 第 ${edits.length+1} 个块操作格式错误，请检查标签配对与 ref、anchor；锚点避开标签，改取不含尖括号、英文双引号的连续原文，不可混用旧格式`);
+      if (!m) throw new Error(`文档 [${id}] 第 ${edits.length+1} 个块操作格式错误，请检查标签闭合、ref 与 anchor 引号，锚点内不可含英文双引号或换行`);
       const attrs = v5Attrs(m[2]), {ref,anchor} = attrs;
       if (Object.keys(attrs).length !== 2 || !/^B[1-9]\d*$/.test(ref || '') || !anchor ||
           Array.from(anchor.trim()).length < 2 || Array.from(anchor).length > 64)
@@ -542,16 +547,18 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
     if (/^<op\s+action="NONE"\s*\/>$/.test(body)) return {focus,globalRules,ops};
     if (!body) throw new Error('缺少主题操作');
     // 连续读取全部操作，拒绝残缺、重复或混合 NONE 的结果。
+    const structure = maskV5Anchors(body);
     const op = /<op((?:\s+[a-z_]+="[^"]*")+)\s*(?:\/>|>([\s\S]*?)<\/op>)/y;
     let pos = 0;
     while (pos < body.length) {
       op.lastIndex = pos;
-      const match = op.exec(body);
+      const match = op.exec(structure);
       if (!match || /<op\b/.test(match[2] || '')) throw new Error('主题操作格式错误');
       pos = op.lastIndex;
       while (pos < body.length && /\s/.test(body[pos])) pos++;
       const a = v5Attrs(match[1]), action = a.action, count = Object.keys(a).length;
-      const content = (match[2] || '').trim();
+      const contentEnd = op.lastIndex - '</op>'.length;
+      const content = match[2] === undefined ? '' : body.slice(contentEnd-match[2].length,contentEnd).trim();
       if (action !== 'PATCH' && /<\//.test(content)) throw new Error('主题操作格式错误');
       if (!a.id || !validV5Id(a.id) || seen.has(a.id)) throw new Error('主题编号错误或重复');
       seen.add(a.id);
@@ -624,6 +631,13 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
     return lines;
   }
 
+  function matchesV5Anchor(line, anchor) {
+    if (line.includes(anchor)) return true;
+    // 只容忍省略原行中成对的单反引号，不折叠空白、运算符或任意标点。
+    if (anchor.includes('`') || line.includes('``') || line.includes('\\`')) return false;
+    const parts = line.split('`');
+    return parts.length > 1 && parts.length % 2 === 1 && parts.join('').includes(anchor);
+  }
   // 只按原始快照定位，按偏移一次重建，禁止后续编辑引用已改写的位置。
   function applyV5BlockEdits(source, edits, id, blocks) {
     const groups = new Map(), errors = new Set();
@@ -634,7 +648,7 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
         continue;
       }
       const {start,end} = block;
-      if (!source.slice(start,end).includes(anchor)) errors.add(`${ref} ${kind} 锚点不匹配，请取原行连续短语`);
+      if (!matchesV5Anchor(source.slice(start,end),anchor)) errors.add(`${ref} ${kind} 锚点不匹配，请从本轮初始原行复制，不能引用新生成文字`);
       if (!groups.has(ref)) groups.set(ref,{start,end,before:[],after:[],remove:false});
       const group = groups.get(ref);
       if (group.remove || (kind === 'remove' && (group.edit || group.before.length || group.after.length))) {
