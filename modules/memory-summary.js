@@ -473,7 +473,50 @@
     if (rest.trim()) throw new Error('主题属性格式错误');
     return attrs;
   }
+  // 主笔请求专用，不改已保存的模板、正文或召回上下文。
+  const v5BlockProtocol = `本轮 PATCH 以下列块协议为准，替代旧 find/replace 说明及示例。每篇元数据后按非空行标注 [B编号]: JSON字符串，解码后才是原文，编号不属于正文。
+同一主题仅一个 PATCH，内含一个或多个以下操作（示例编号不可照抄）：
+<edit ref="B1" anchor="自动总结">替换后的完整行</edit>
+<remove ref="B2" anchor="后续规划" />
+<before ref="B3" anchor="技术约束">前插新行</before>
+<after ref="B4" anchor="默认设置">后插新行</after>
+ref 只能引用本轮本篇编号，每块最多一次。anchor 逐字复制该行有辨识度的连续短原文（2至64字，不含英文双引号或尖括号）。保留该行其他有效内容与缩进。不同位置分开操作，迁出后别漏删旧规划。不可混用旧格式，不得写回临时行标记。`;
+
+  function buildV5BlockRequest(prompt, entities, ids) {
+    const blocks = new Map();
+    const detail = ids.map(id => {
+      const {content, ...meta} = entities[id];
+      const lines = [JSON.stringify(meta)];
+      for (const {start,end} of v5PatchLines(content)) {
+        const ref = 'B' + (blocks.size + 1);
+        blocks.set(ref, {id, source:content, start, end});
+        lines.push(`[${ref}]: ${JSON.stringify(content.slice(start,end))}`);
+      }
+      return lines.join('\n').replace(/</g, '\\u003c');
+    }).join('\n');
+    return {system:ids.length ? prompt + '\n\n' + v5BlockProtocol : prompt, detail, blocks};
+  }
+
+  function parseV5BlockEdits(content, id) {
+    const edits = [];
+    const pattern = /<(edit|before|after|remove)((?:\s+[a-z_]+="[^"\r\n<>]*")+)\s*(?:\/>|>([\s\S]*?)<\/\1>)\s*/y;
+    while (pattern.lastIndex < content.length) {
+      const m = pattern.exec(content);
+      if (!m) throw new Error(`文档 [${id}] 第 ${edits.length+1} 个块操作格式错误，请检查标签配对与 ref、anchor，不可混用旧格式`);
+      const attrs = v5Attrs(m[2]), {ref,anchor} = attrs;
+      if (Object.keys(attrs).length !== 2 || !/^B[1-9]\d*$/.test(ref || '') || !anchor ||
+          Array.from(anchor.trim()).length < 2 || Array.from(anchor).length > 64)
+        throw new Error(`文档 [${id}] 块操作仅允许 ref="B编号" 和 anchor="2至64字原文"`);
+      const kind = m[1], value = m[3];
+      if (kind === 'remove' ? value !== undefined : !value?.trim() || /<\/|<(?:edit|before|after|remove|find|replace)\b/.test(value))
+        throw new Error(`文档 [${id}] ${ref} 删除须用自闭合 remove，其他操作须提供非空正文，禁止嵌套标签`);
+      edits.push({kind,ref,anchor,value});
+    }
+    return edits;
+  }
+
   function parseV5PatchEdits(content, id) {
+    if (/^<(?:edit|remove|before|after)\s+[a-z_]+=/.test(content)) return parseV5BlockEdits(content,id);
     const edits = [];
     // 连续消费整个正文，不能跳过损坏的 edit；保留片段的缩进和换行。
     const edit = /<edit>\s*<find>([\s\S]*?)<\/find>\s*<replace>([\s\S]*?)<\/replace>\s*<\/edit>\s*/y;
@@ -491,6 +534,7 @@
     const {xml} = v5Xml(rawText);
     const blocks = /^<focus>([\s\S]*?)<\/focus>\s*<global_rules>([\s\S]*?)<\/global_rules>\s*<entity_ops>([\s\S]*?)<\/entity_ops>$/.exec(xml);
     if (!blocks || /<\//.test(blocks[1] + blocks[2])) throw new Error('焦点或红线格式错误');
+    if (/\[B[1-9]\d*\][ \t]*[:：]/.test(xml)) throw new Error('请移除临时块标记，仅在 ref 属性引用编号');
     const focus = blocks[1].trim(), globalRules = blocks[2].trim(), body = blocks[3].trim();
     // 焦点 400 字、红线 600 字仅为提示词软上限。
     if (Array.from(globalRules).length > 1500) throw new Error('全局红线超过1500字');
@@ -580,6 +624,35 @@
     return lines;
   }
 
+  // 只按原始快照定位，按偏移一次重建，禁止后续编辑引用已改写的位置。
+  function applyV5BlockEdits(source, edits, id, blocks) {
+    const seen = new Set();
+    const changes = edits.map(({kind,ref,anchor,value}) => {
+      const block = blocks.get(ref);
+      if (!block || block.id !== id || block.source !== source) throw new Error(`文档 [${id}] ${ref} 不属于本篇或快照已过期`);
+      if (seen.has(ref)) throw new Error(`文档 [${id}] ${ref} 重复操作，请合并为一次替换`);
+      seen.add(ref);
+      let {start,end} = block;
+      if (!source.slice(start,end).includes(anchor)) throw new Error(`文档 [${id}] ${ref} 锚点不匹配，请核对编号及该行连续原文`);
+      const following = /^(?:\r\n|\n|\r)/.exec(source.slice(end,end+2))?.[0];
+      const preceding = /(?:\r\n|\n|\r)$/.exec(source.slice(Math.max(0,start-2),start))?.[0];
+      const eol = following || preceding || '\n';
+      if (kind === 'remove') return {start,end:end+(following || '').length,text:''};
+      let text = value.replace(/\r\n?|\n/g,eol);
+      if (kind === 'before') { text += eol; end = start; }
+      if (kind === 'after') { text = eol + text; start = end; }
+      return {start,end,text};
+    }).sort((a,b) => a.start-b.start);
+    let pos = 0, result = '';
+    for (const change of changes) {
+      result += source.slice(pos,change.start) + change.text;
+      pos = change.end;
+    }
+    result += source.slice(pos);
+    if (!result.trim()) throw new Error(`文档 [${id}] 不可清空正文，请核对删除范围`);
+    return result;
+  }
+
   function applyV5PatchEdits(originalContent, edits, docId) {
     let text = originalContent;
     for (const {find,replace} of edits) {
@@ -611,7 +684,7 @@
   }
 
   // 仅替换副本中的文档对象，验证失败时整批丢弃，成功后直接提交预演结果。
-  function applyMemoryV5Ops(entities, ops, fetchedIds, updatedAt) {
+  function applyMemoryV5Ops(entities, ops, fetchedIds, updatedAt, blocks) {
     const next = {...entities};
     for (const {action,edits,...doc} of ops) {
       const {id} = doc;
@@ -624,7 +697,12 @@
       else if (action === 'UPSERT') next[id] = {...doc,updatedAt};
       else {
         const old = entities[id];
-        const content = action === 'PATCH' ? applyV5PatchEdits(old.content,edits,id) : old.content + '\n\n' + doc.content;
+        let content;
+        if (action === 'APPEND') content = old.content + '\n\n' + doc.content;
+        else if (edits[0]?.kind) {
+          if (!blocks) throw new Error('缺少本轮调阅快照，无法定位块');
+          content = applyV5BlockEdits(old.content,edits,id,blocks);
+        } else content = applyV5PatchEdits(old.content,edits,id);
         next[id] = {...old,...doc,content,updatedAt};
       }
     }
@@ -640,10 +718,10 @@
       raw => parseMemoryV5Ids(raw,'fetch',oldEntities),retry,debug);
     throwIfAborted(task.controller.signal);
     assertTarget(ctx);
-    const detail = ids.map(id => JSON.stringify(oldEntities[id])).join('\n');
+    const {system,detail,blocks} = buildV5BlockRequest(meta.summarizePrompt,oldEntities,ids);
     const payload = [`<current_focus>${state.focus}</current_focus>`, `<global_rules>${state.globalRules}</global_rules>`,
       newDialogue.index, `<fetched_entities_detail>\n${detail}\n</fetched_entities_detail>`,newDialogue.dialogue].join('\n');
-    const messages = [{role:'system',content:meta.summarizePrompt},{role:'user',content:payload}];
+    const messages = [{role:'system',content:system},{role:'user',content:payload}];
     debug.title = '归档主笔 ' + debug.meta.floorRange;
     debug.meta = {...debug.meta,recentIds:ids};
     let entities, updatedAt;
@@ -651,7 +729,7 @@
       try {
         const result = parseMemoryV5ArchivistXml(raw);
         updatedAt = Date.now();
-        entities = applyMemoryV5Ops(state.entities,result.ops,ids,updatedAt);
+        entities = applyMemoryV5Ops(state.entities,result.ops,ids,updatedAt,blocks);
         return {valid:true,value:result};
       } catch (err) {
         return {valid:false,error:err.message};
@@ -4021,7 +4099,7 @@
     value: Object.freeze({
       V5_ENG_ARCHIVIST_SCOUT_PROMPT, V5_ENG_ARCHIVIST_ARCHIVIST_PROMPT,
       createMemoryV5State, v5Index, v5Dialogue, buildMemoryV5SummaryPayload,
-      parseMemoryV5Ids, parseMemoryV5ArchivistXml, applyV5PatchEdits, applyMemoryV5Ops
+      parseMemoryV5Ids, parseMemoryV5ArchivistXml, buildV5BlockRequest, applyV5PatchEdits, applyMemoryV5Ops
     })
   });
   // 新版本的具名出口与既有入口共用同一个模块实例。
