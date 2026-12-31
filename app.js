@@ -1742,8 +1742,25 @@
       });
       if (wbList.length > 0) meta.triggeredWorldbooks = wbList;
     }
+    var docs = normalizeInjectedMemoryDocs(raw.injectedMemoryDocs);
+    if (docs.length) meta.injectedMemoryDocs = docs;
+    else delete meta.injectedMemoryDocs;
 
     return Object.keys(meta).length > 0 ? meta : null;
+  }
+
+  // 仅保留本轮文档快照字段，完整保留正文的空白和换行。
+  function normalizeInjectedMemoryDocs(list) {
+    if (!Array.isArray(list)) return [];
+    return list.filter(function (doc) {
+      return doc && typeof doc.title === 'string' && doc.title.trim();
+    }).map(function (doc) {
+      var snapshot = {};
+      ['id', 'title', 'category', 'summary', 'content', 'reason'].forEach(function (key) {
+        snapshot[key] = typeof doc[key] === 'string' ? doc[key] : '';
+      });
+      return snapshot;
+    });
   }
 
   // === [ANCHOR: CHAT_PARAMS] 对话参数（全局默认 + 子对话独立，主对话兼容镜像） ===
@@ -5455,7 +5472,8 @@
     var meta = msg && msg.meta && typeof msg.meta === 'object' ? msg.meta : null;
     var wbList = normalizeWbTriggeredList(meta ? meta.triggeredWorldbooks : null);
 
-    if (!text && wbList.length === 0) return null;
+    var memList = meta && Array.isArray(meta.injectedMemoryDocs) ? meta.injectedMemoryDocs : [];
+    if (!text && wbList.length === 0 && memList.length === 0) return null;
 
     var bar = document.createElement('div');
     bar.className = 'msg-meta';
@@ -5477,28 +5495,39 @@
       if (typeof msgIndex === 'number') wbBadge.setAttribute('data-msg-index', String(msgIndex));
       bar.appendChild(wbBadge);
     }
+    if (memList.length > 0) {
+      var memBadge = document.createElement('button');
+      memBadge.type = 'button';
+      memBadge.className = 'wb-trigger-badge mem-doc-badge';
+      memBadge.textContent = '已注入记忆库文档: ' + memList.length + ' 条 ▾';
+      memBadge.title = '点击查看本轮注入的记忆库主题文档明细';
+      if (typeof msgIndex === 'number') memBadge.setAttribute('data-msg-index', String(msgIndex));
+      bar.appendChild(memBadge);
+    }
 
     return bar;
   }
 
-  // === [ANCHOR: WB_TRIGGER_DETAIL] 世界书触发明细弹窗 ===
+  // === [ANCHOR: WB_TRIGGER_DETAIL] 世界书触发与记忆库文档注入明细弹窗 ===
 
   /**
-   * 打开世界书触发明细弹窗
    * @param {number} msgIndex 消息在 session.messages 中的真实下标
+   * @param {boolean} [isMemory] 是否展示 5.0 文档快照
    */
-  function openWbTriggeredDetail(msgIndex) {
+  function openWbTriggeredDetail(msgIndex, isMemory) {
     if (!els.wbDetailModal || !els.wbDetailList) return;
     var session = getCurrentSession();
     var msg = session && session.messages[msgIndex];
     var meta = msg && msg.meta && typeof msg.meta === 'object' ? msg.meta : null;
-    var list = normalizeWbTriggeredList(meta ? meta.triggeredWorldbooks : null);
+    var list = isMemory ? normalizeInjectedMemoryDocs(meta && meta.injectedMemoryDocs)
+      : normalizeWbTriggeredList(meta ? meta.triggeredWorldbooks : null);
+    if (els.wbDetailTitle) els.wbDetailTitle.textContent = isMemory ? '记忆库文档注入明细' : '世界书触发明细';
 
     els.wbDetailList.innerHTML = '';
     if (!list.length) {
       var empty = document.createElement('div');
       empty.className = 'wb-detail-empty';
-      empty.textContent = '本轮没有通过关键词命中的世界书词条（常驻条目不计入统计）。';
+      empty.textContent = isMemory ? '本轮未注入记忆库文档' : '本轮没有通过关键词命中的世界书词条（常驻条目不计入统计）。';
       els.wbDetailList.appendChild(empty);
     }
 
@@ -5517,13 +5546,17 @@
 
       var title = document.createElement('span');
       title.className = 'wb-detail-title';
-      title.textContent =
-        (item.bookName ? '[' + item.bookName + '] ' : '') + (item.entryName || '未命名词条');
-      titleWrap.appendChild(title);
-
       var subParts = [];
-      if (item.matchedKey) subParts.push('命中词：' + item.matchedKey);
-      subParts.push('注入位置：' + wbPositionLabel(item));
+      if (isMemory) {
+        title.textContent = (item.category ? '[' + item.category + '] ' : '') + item.title;
+        subParts.push('注入位置：@Depth 1');
+        if (item.reason) subParts.push('命中原因：' + item.reason);
+      } else {
+        title.textContent = (item.bookName ? '[' + item.bookName + '] ' : '') + (item.entryName || '未命名词条');
+        if (item.matchedKey) subParts.push('命中词：' + item.matchedKey);
+        subParts.push('注入位置：' + wbPositionLabel(item));
+      }
+      titleWrap.appendChild(title);
       var sub = document.createElement('span');
       sub.className = 'wb-detail-sub-line';
       sub.textContent = subParts.join(' · ');
@@ -5538,7 +5571,7 @@
 
       var body = document.createElement('div');
       body.className = 'wb-detail-content';
-      body.textContent = item.content || '（该词条内容为空）';
+      body.textContent = isMemory ? item.content : (item.content || '（该词条内容为空）');
 
       card.appendChild(head);
       card.appendChild(body);
@@ -5546,12 +5579,15 @@
     });
 
     if (els.wbDetailSub) {
-      els.wbDetailSub.textContent = list.length
+      els.wbDetailSub.textContent = isMemory
+        ? '本轮共注入 ' + list.length + ' 篇主题文档，点击条目可展开注入内容'
+        : list.length
         ? '本轮共命中 ' + list.length + ' 条关键词词条，点击条目可展开注入内容（常驻条目不计入统计）'
         : '本轮没有通过关键词命中的词条（常驻条目不计入统计）';
     }
     if (els.wbDetailFoot) {
-      els.wbDetailFoot.textContent = list.length ? '共 ' + list.length + ' 条' : '无命中词条';
+      els.wbDetailFoot.textContent = isMemory ? '共 ' + list.length + ' 篇'
+        : list.length ? '共 ' + list.length + ' 条' : '无命中词条';
     }
 
     els.wbDetailModal.classList.add('show');
@@ -10922,6 +10958,8 @@
       Object.assign({}, memoryOptions || {}, {deferV4Injection:true, pinnedMessages:pinned.selected})
     );
     var memoryV4Injection = requestMessages.memoryV4Injection || null;
+    var injectedMemoryDocs = memoryV4Injection && Array.isArray(memoryV4Injection.recalledDocs)
+      ? memoryV4Injection.recalledDocs : [];
     var includedHistory = memoryV4Injection ? requestMessages.filter(function (msg) { return typeof msg.floor === 'number'; }) : requestMessages.slice();
     requestMessages = requestMessages.map(function (msg) { return {role:msg.role, content:msg.content}; });
 
@@ -11116,7 +11154,7 @@
     if (slots.length || pinned.text || memoryV4Injection || modeSystemText) requestMessages.forEach(function (msg) { delete msg._v4MainSystem; });
     var transportTail = buildTransportTail(autoTitleTarget, memoryOptions && memoryOptions.inlineTodo, params.antiTruncateEnabled === true);
     if (transportTail) requestMessages.push(transportTail);
-    return {apiMessages:requestMessages, history:includedHistory, appendSlots:slotBase ? appendSlots : null, todoIndex:todoIndex, hasTodoBlock:!!todoText, transportTail:transportTail, memoryV4:memoryV4Injection && memoryV4Injection.metadata, systemPromptChars:mergedSystemPrompt.length + (modeSystemText ? modeSystemText.length : 0), prefillPrefix:prefillPrefix, triggeredEntryNames:triggeredEntryNames, triggeredEntries:triggeredEntryDetails, injectedEntries:ctxResult && ctxResult.injectedEntries || []};
+    return {apiMessages:requestMessages, history:includedHistory, appendSlots:slotBase ? appendSlots : null, todoIndex:todoIndex, hasTodoBlock:!!todoText, transportTail:transportTail, memoryV4:memoryV4Injection && memoryV4Injection.metadata, injectedMemoryDocs:injectedMemoryDocs, systemPromptChars:mergedSystemPrompt.length + (modeSystemText ? modeSystemText.length : 0), prefillPrefix:prefillPrefix, triggeredEntryNames:triggeredEntryNames, triggeredEntries:triggeredEntryDetails, injectedEntries:ctxResult && ctxResult.injectedEntries || []};
   }
 
   function isDefaultSubChatTitle(t) {
@@ -12163,6 +12201,7 @@
     var prefillPrefix = assembled.prefillPrefix;
     var triggeredEntryNames = assembled.triggeredEntryNames;
     var triggeredEntryDetails = assembled.triggeredEntries;
+    var injectedMemoryDocs = assembled.injectedMemoryDocs;
     /**
      * 把预输入前缀合并进 AI 正文（流式与非流式渲染共用）
      * 若 AI 正文本身已以预输入开头（接口复述了预输入），则只保留一份，避免重复
@@ -13132,6 +13171,9 @@
           timeStr: formatClockTime()
         };
         if (roundCostText) assistantMsg.meta.costText = roundCostText;
+        if (injectedMemoryDocs.length > 0) {
+          assistantMsg.meta.injectedMemoryDocs = normalizeInjectedMemoryDocs(injectedMemoryDocs);
+        }
         // 本轮命中的世界书词条：优先写入明细（书名/条目/命中词/位置/内容），
         // 旧版世界书模块只回传名称数组时退化为名称列表，保证弹窗仍可展示
         if (triggeredEntryDetails.length > 0) {
@@ -15270,14 +15312,14 @@
     if (els.wbDetailDone) {
       els.wbDetailDone.addEventListener('click', closeWbTriggeredDetail);
     }
-    // 聊天区内点击「已触发世界书」标签 → 打开明细
+    // 世界书与记忆库胶囊复用明细弹窗。
     if (els.chatArea) {
       els.chatArea.addEventListener('click', function (e) {
         var badge = e.target.closest ? e.target.closest('.wb-trigger-badge') : null;
         if (!badge) return;
         e.stopPropagation();
         var idx = parseInt(badge.getAttribute('data-msg-index'), 10);
-        if (isFinite(idx) && idx >= 0) openWbTriggeredDetail(idx);
+        if (isFinite(idx) && idx >= 0) openWbTriggeredDetail(idx, badge.classList.contains('mem-doc-badge'));
       });
     }
     // 明细列表：点击条目头展开 / 收起内容

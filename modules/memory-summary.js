@@ -583,7 +583,11 @@
     const depth1Text = docs.length ? `<recalled_topic_documents>\n${docs.map(e => `【${e.title}】\n${e.content}`).join('\n\n')}
 请自然运用以上背景知识，不要生硬报出内部 ID。
 </recalled_topic_documents>` : '';
-    return {frontSystemText, depth1Text};
+    const recalledDocs = docs.map(e => ({
+      id: e.id, title: e.title, category: e.category || '', summary: e.summary || '',
+      content: e.content || '', reason: state.lastRetrievalReason || ''
+    }));
+    return {frontSystemText, depth1Text, recalledDocs};
   }
 
   // 4.0 独立状态，不从旧总纲、JSON 状态树或事件适配层迁移。
@@ -3686,7 +3690,8 @@
     });
     flushHistory();
     // 未来召回尚未确定，说明放在载荷列表之后，不虚构插入位置或切断真实历史段。
-    if (getMeta(session, memoryOwner(session)).recallBeforeSend === true) {
+    const previewMeta = getMeta(session, memoryOwner(session));
+    if (!isV5Mode(previewMeta.memoryMode) && previewMeta.recallBeforeSend === true) {
       card('【检索 AI 注入位置说明 · 深度待定】', '发送时检索，按命中事件深度插入；不代表本次确定载荷。', 'recall-note', true, 0);
     }
   }
