@@ -480,7 +480,7 @@
 <remove ref="B2" anchor="后续规划" />
 <before ref="B3" anchor="技术约束">前插新行</before>
 <after ref="B4" anchor="默认设置">后插新行</after>
-ref 只能引用本轮本篇编号，每块最多一次。anchor 逐字复制该行有辨识度的连续短原文（2至64字，不含英文双引号或尖括号）。保留该行其他有效内容与缩进。不同位置分开操作，迁出后别漏删旧规划。不可混用旧格式，不得写回临时行标记。`;
+ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一次限制：同一编号最多一次 edit，可同时 before 和 after；同侧多次插入按输出顺序排列，禁止重复插入相同内容。remove 必须单独使用，不得与同编号其他操作组合。所有锚点均取自改写前的原行。anchor 逐字复制该行有辨识度的连续短原文（2至64字，不含英文双引号或尖括号）。保留该行其他有效内容与缩进。不同位置分开操作，迁出后别漏删旧规划。不可混用旧格式，不得写回临时行标记。`;
 
   function buildV5BlockRequest(prompt, entities, ids) {
     const blocks = new Map();
@@ -502,7 +502,7 @@ ref 只能引用本轮本篇编号，每块最多一次。anchor 逐字复制该
     const pattern = /<(edit|before|after|remove)((?:\s+[a-z_]+="[^"\r\n<>]*")+)\s*(?:\/>|>([\s\S]*?)<\/\1>)\s*/y;
     while (pattern.lastIndex < content.length) {
       const m = pattern.exec(content);
-      if (!m) throw new Error(`文档 [${id}] 第 ${edits.length+1} 个块操作格式错误，请检查标签配对与 ref、anchor，不可混用旧格式`);
+      if (!m) throw new Error(`文档 [${id}] 第 ${edits.length+1} 个块操作格式错误，请检查标签配对与 ref、anchor；锚点避开标签，改取不含尖括号、英文双引号的连续原文，不可混用旧格式`);
       const attrs = v5Attrs(m[2]), {ref,anchor} = attrs;
       if (Object.keys(attrs).length !== 2 || !/^B[1-9]\d*$/.test(ref || '') || !anchor ||
           Array.from(anchor.trim()).length < 2 || Array.from(anchor).length > 64)
@@ -626,21 +626,37 @@ ref 只能引用本轮本篇编号，每块最多一次。anchor 逐字复制该
 
   // 只按原始快照定位，按偏移一次重建，禁止后续编辑引用已改写的位置。
   function applyV5BlockEdits(source, edits, id, blocks) {
-    const seen = new Set();
-    const changes = edits.map(({kind,ref,anchor,value}) => {
+    const groups = new Map(), errors = new Set();
+    for (const {kind,ref,anchor,value} of edits) {
       const block = blocks.get(ref);
-      if (!block || block.id !== id || block.source !== source) throw new Error(`文档 [${id}] ${ref} 不属于本篇或快照已过期`);
-      if (seen.has(ref)) throw new Error(`文档 [${id}] ${ref} 重复操作，请合并为一次替换`);
-      seen.add(ref);
-      let {start,end} = block;
-      if (!source.slice(start,end).includes(anchor)) throw new Error(`文档 [${id}] ${ref} 锚点不匹配，请核对编号及该行连续原文`);
+      if (!block || block.id !== id || block.source !== source) {
+        errors.add(`${ref} 不属于本篇或快照已过期`);
+        continue;
+      }
+      const {start,end} = block;
+      if (!source.slice(start,end).includes(anchor)) errors.add(`${ref} ${kind} 锚点不匹配，请取原行连续短语`);
+      if (!groups.has(ref)) groups.set(ref,{start,end,before:[],after:[],remove:false});
+      const group = groups.get(ref);
+      if (group.remove || (kind === 'remove' && (group.edit || group.before.length || group.after.length))) {
+        errors.add(`${ref} 删除只能单独执行一次`);
+      } else if (kind === 'remove') group.remove = true;
+      else if (kind === 'edit') {
+        if (group.edit) errors.add(`${ref} 重复替换，请合并为一次 edit`);
+        group.edit = value;
+      } else {
+        const text = value.replace(/\r\n?/g,'\n');
+        if (group[kind].includes(text)) errors.add(`${ref} ${kind} 重复插入相同内容`);
+        group[kind].push(text);
+      }
+    }
+    if (errors.size) throw new Error(`文档 [${id}] ${[...errors].join('；')}`);
+    // 同侧按指令顺序拼接，不论 edit 在前还是在后都只消费一次原行。
+    const changes = [...groups.values()].map(({start,end,remove,before,edit,after}) => {
       const following = /^(?:\r\n|\n|\r)/.exec(source.slice(end,end+2))?.[0];
       const preceding = /(?:\r\n|\n|\r)$/.exec(source.slice(Math.max(0,start-2),start))?.[0];
       const eol = following || preceding || '\n';
-      if (kind === 'remove') return {start,end:end+(following || '').length,text:''};
-      let text = value.replace(/\r\n?|\n/g,eol);
-      if (kind === 'before') { text += eol; end = start; }
-      if (kind === 'after') { text = eol + text; start = end; }
+      if (remove) return {start,end:end+(following || '').length,text:''};
+      const text = [...before,edit ?? source.slice(start,end),...after].map(line=>line.replace(/\r\n?|\n/g,eol)).join(eol);
       return {start,end,text};
     }).sort((a,b) => a.start-b.start);
     let pos = 0, result = '';
@@ -685,7 +701,7 @@ ref 只能引用本轮本篇编号，每块最多一次。anchor 逐字复制该
 
   // 仅替换副本中的文档对象，验证失败时整批丢弃，成功后直接提交预演结果。
   function applyMemoryV5Ops(entities, ops, fetchedIds, updatedAt, blocks) {
-    const next = {...entities};
+    const next = {...entities}, blockErrors = [];
     for (const {action,edits,...doc} of ops) {
       const {id} = doc;
       const exists = Object.prototype.hasOwnProperty.call(entities,id);
@@ -701,11 +717,13 @@ ref 只能引用本轮本篇编号，每块最多一次。anchor 逐字复制该
         if (action === 'APPEND') content = old.content + '\n\n' + doc.content;
         else if (edits[0]?.kind) {
           if (!blocks) throw new Error('缺少本轮调阅快照，无法定位块');
-          content = applyV5BlockEdits(old.content,edits,id,blocks);
+          try { content = applyV5BlockEdits(old.content,edits,id,blocks); }
+          catch (error) { blockErrors.push(error.message); continue; }
         } else content = applyV5PatchEdits(old.content,edits,id);
         next[id] = {...old,...doc,content,updatedAt};
       }
     }
+    if (blockErrors.length) throw new Error(`请一次修正全部块错误，保留其他有效修改：${blockErrors.join('；')}`);
     return next;
   }
 
