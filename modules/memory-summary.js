@@ -4016,6 +4016,14 @@
     DEFAULT_SUMMARIZE_PROMPT: DEFAULT_SUMMARIZE_PROMPT,
     DEFAULT_RECALL_PROMPT: DEFAULT_RECALL_PROMPT
   };
+  // 离线质检只读入口：仅暴露纯函数与默认提示词，不提供宿主数据。
+  Object.defineProperty(window.MemorySummaryModule, '__v5TestKit', {
+    value: Object.freeze({
+      V5_ENG_ARCHIVIST_SCOUT_PROMPT, V5_ENG_ARCHIVIST_ARCHIVIST_PROMPT,
+      createMemoryV5State, v5Index, v5Dialogue, buildMemoryV5SummaryPayload,
+      parseMemoryV5Ids, parseMemoryV5ArchivistXml, applyV5PatchEdits, applyMemoryV5Ops
+    })
+  });
   // 新版本的具名出口与既有入口共用同一个模块实例。
   window.MyChatMemorySummary = window.MemorySummaryModule;
 })();
