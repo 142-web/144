@@ -776,8 +776,7 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
     if (!blocks || /<\//.test(blocks[1] + blocks[2])) throw new Error('焦点或红线格式错误');
     if (/\[B[1-9]\d*\][ \t]*[:：]/.test(xml)) throw new Error('请移除临时块标记，仅在 ref 属性引用编号');
     const focus = blocks[1].trim(), globalRules = blocks[2].trim(), body = blocks[3].trim();
-    // 焦点 400 字、红线 600 字仅为提示词软上限。
-    if (Array.from(globalRules).length > 1500) throw new Error('全局红线超过1500字');
+    // 焦点与全局红线均不按总长度拒绝或截断。
     const ops = [], seen = new Set();
     if (/^<op\s+action="NONE"\s*\/>$/.test(body)) return {focus,globalRules,ops};
     if (!body) throw new Error('缺少主题操作');
