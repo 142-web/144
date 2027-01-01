@@ -50,7 +50,7 @@
     });
   }
   async function geminiRequest(provider, url, options) {
-    if (!/\/chat\/completions$/i.test(url)) return window.fetch(url, options);
+    if (!/\/chat\/completions$/i.test(url)) return sendModel(url, options);
     var body = JSON.parse(options.body), systems = [], contents = [];
     body.messages.forEach(function (msg) {
       if (msg.role === 'system') { systems.push(msg.content); return; }
@@ -66,7 +66,7 @@
     [['temperature','temperature'],['top_p','topP'],['max_tokens','maxOutputTokens']].forEach(function (pair) { if (body[pair[0]] !== undefined) payload.generationConfig[pair[1]] = body[pair[0]]; });
     var base = url.replace(/\/chat\/completions$/i, '').replace(/\/openai\/?$/i, '');
     var opts = Object.assign({}, options, {headers:{'Content-Type':'application/json', 'x-goog-api-key':provider.apiKey || ''}, body:JSON.stringify(payload)});
-    var response = await window.fetch(base + '/models/' + encodeURIComponent(body.model) + ':generateContent', opts);
+    var response = await sendModel(base + '/models/' + encodeURIComponent(body.model) + ':generateContent', opts);
     if (!response.ok) return response;
     var data = await response.json();
     var parts = data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts || [];
@@ -76,9 +76,23 @@
     // 原生生成响应转换成宿主 SSE；不伪造逐字流式，保留统一消费接口。
     return new Response('data: ' + JSON.stringify({choices:[{delta:{content:text}}], usage:result.usage}) + '\n\ndata: [DONE]\n\n', {headers:{'Content-Type':'text/event-stream'}});
   }
+  // 桌面版标准 HTTPS 渠道由本地桥代发，其他环境保持原生请求。失败不重发。
+  function sendModel(url, options) {
+    var relay = window.MyChatAgent && window.MyChatAgent.relayModel;
+    if (relay) {
+      var target = new URL(url, window.location.href);
+      if (target.protocol === 'https:' && !target.port && !target.search && !target.hash &&
+          !target.username && !target.password && /\.[a-z]{2,63}$/.test(target.hostname) &&
+          !/\.(local|localhost|internal|lan|home|arpa)$/.test(target.hostname) &&
+          /^\/(?:[\w.-]+\/)*(?:models|messages|chat\/completions|models\/[\w.-]+:generateContent)$/.test(target.pathname)) {
+        return relay(target.href, options || {});
+      }
+    }
+    return window.fetch(url, options);
+  }
   async function request(provider, url, options) {
     if (provider && provider.apiType === 'gemini') return geminiRequest(provider, url, options);
-    if (!provider || provider.apiType !== 'anthropic') return window.fetch(url, options);
+    if (!provider || provider.apiType !== 'anthropic') return sendModel(url, options);
     var opts = Object.assign({}, options);
     opts.headers = Object.assign({}, options.headers);
     delete opts.headers.Authorization;
@@ -103,7 +117,7 @@
       if (body.temperature !== undefined) body.temperature = Math.max(0, Math.min(1, body.temperature));
       opts.body = JSON.stringify(body);
     }
-    var response = await window.fetch(url, opts);
+    var response = await sendModel(url, opts);
     if (!response.ok || !isChat) return response;
     if (!body.stream) {
       var data = await response.json();

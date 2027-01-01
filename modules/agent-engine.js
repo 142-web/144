@@ -1483,7 +1483,20 @@
     track.appendChild(capsule);
     host.initToolbarSorting();
   }
+  // 模型传输独立于工具执行；桥令牌留在闭包内，不交给渠道模块。
+  function relayModel(url, options) {
+    var headers = new Headers(options.headers);
+    var type = headers.has('x-api-key') ? 'anthropic' : headers.has('x-goog-api-key') ? 'gemini' : 'openai';
+    var key = headers.get('x-api-key') || headers.get('x-goog-api-key') || (headers.get('Authorization') || '').replace(/^Bearer(?: +|$)/i, '');
+    return window.fetch(bridgeOrigin + '/model/relay', {
+      method: 'POST', signal: options.signal, body: options.body, redirect: 'error',
+      credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer',
+      headers: { Authorization: 'Bearer ' + bridgeToken, 'Content-Type': 'application/json',
+        'X-Model-URL': url, 'X-Model-Type': type, 'X-Model-Key': key }
+    });
+  }
   window.MyChatAgent = Object.freeze({
+    relayModel: bridgeToken && window.location.origin === desktopOrigin ? relayModel : null,
     executeTool: executeTool,
     readWorkflowNote: (args, context) => executeTool(workflowRead, args, context),
     canSearchWorkspace: sub => !!(sub && sub === owner() && sub.workspacePath && bridgeToken && window.location.origin === desktopOrigin && (mode === 'Code' || mode === 'Ask')),
