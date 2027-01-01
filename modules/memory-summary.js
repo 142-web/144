@@ -1840,14 +1840,13 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
     };
     if (maxTokens) body.max_tokens = maxTokens;
 
-    // 覆盖连接与响应体读取，超时后可进入调用方的自动重试。
+    // 连接与响应体读取不设时限，仍响应任务主动停止。
     var controller = new AbortController();
     var onAbort = function () { controller.abort(); };
     if (signal) {
       throwIfAborted(signal);
       signal.addEventListener('abort', onAbort, {once:true});
     }
-    var timer = setTimeout(function () { controller.abort(); }, 120000);
     var res;
     var rawText;
     try {
@@ -1868,7 +1867,6 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
       throwIfAborted(signal);
       throw error;
     } finally {
-      clearTimeout(timer);
       if (signal) signal.removeEventListener('abort', onAbort);
     }
     if (!res.ok) {
