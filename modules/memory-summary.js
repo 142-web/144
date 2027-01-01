@@ -1561,6 +1561,38 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
     };
   }
 
+  // 活动进度仍供宿主直接读取；非活动模式只保存进度和原快照，不复制正文库。
+  function withModeProgress(data, mode, clear = false) {
+    const current = data.memoryState.mode;
+    const saved = {...data.inactiveProgress};
+    const empty = () => ({summarizedFloorCursor:0,lastSummaryAt:null,snapshots:[]});
+    const active = empty();
+    for (const snap of data.snapshots) {
+      // 未标模式的早期快照属于旧库，不能随 5.0 清空。
+      const key = normalizeMemoryMode(snap.memoryMode || snap.memoryState?.mode ||
+        (snap.v5State ? 'v5_engineering' : isV5Mode(current) ? 'rp' : current));
+      if (key === current) active.snapshots.push(snap);
+      else {
+        const slot = saved[key] || empty();
+        saved[key] = {summarizedFloorCursor:snap.cursor,lastSummaryAt:snap.timestamp || null,
+          snapshots:slot.snapshots.concat(snap)};
+      }
+    }
+    const last = data.snapshots[data.snapshots.length - 1];
+    if (!last || active.snapshots.includes(last) || last.cursor !== data.summarizedFloorCursor) {
+      active.summarizedFloorCursor = data.summarizedFloorCursor;
+      active.lastSummaryAt = data.lastSummaryAt;
+    } else if (active.snapshots.length) {
+      const own = active.snapshots[active.snapshots.length - 1];
+      active.summarizedFloorCursor = own.cursor;
+      active.lastSummaryAt = own.timestamp || null;
+    }
+    saved[current] = active;
+    const progress = clear ? empty() : saved[mode] || empty();
+    delete saved[mode];
+    return {...data,...progress,inactiveProgress:saved,memoryMode:mode,memoryState:{...data.memoryState,mode}};
+  }
+
   function memoryOwner(session) {
     var subs = session && Array.isArray(session.subChats) ? session.subChats : [];
     return subs.find(function (sub) { return sub.id === session.activeSubChatId; }) || subs[0] || session;
@@ -3192,11 +3224,17 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
       var session = bridge.getCurrentSession();
       if (!session) return;
       var data = getMemoryData(session), mode = normalizeMemoryMode(consoleEls.mode.value);
-      data.memoryState.mode = mode;
-      getMeta(session).memoryMode = mode;
-      ensureMemoryStateSynced(data, mode);
+      const owner = memoryOwner(session);
+      if (mode === data.memoryState.mode) return;
+      const next = withModeProgress(data,mode);
+      ensureMemoryStateSynced(next,mode);
+      owner.memoryData = next;
       getMeta(session);
-      saveSession(session);
+      if (!saveSession(session)) {
+        owner.memoryData = data;
+        getMeta(session);
+        notify('保存失败，请重试');
+      }
       refreshTokenMeter();
       renderConsoleIfOpen();
     });
@@ -3532,6 +3570,8 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
     pane.querySelector('#ms-memory-reset').addEventListener('click', async function () {
       if (!isCurrent() || !await window.showAppConfirm({title:'清空记忆', message:'清空当前分支记忆？', danger:true}) || !isCurrent()) return;
       var restored = createMemoryData('general');
+      restored.inactiveProgress = data.inactiveProgress;
+      if (data.v5State) restored.v5State = data.v5State;
       restored.enabled = data.enabled;
       restored.overviewEnabled = data.overviewEnabled;
       restored.overviewEntry.enabled = data.overviewEnabled;
@@ -3541,6 +3581,28 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
       refreshTokenMeter();
       renderConsoleIfOpen();
     });
+  }
+
+  async function clearV5Memory(session,owner,data,state) {
+    const current = () => bridge.getCurrentSession() === session && memoryOwner(session) === owner &&
+      owner.memoryData === data && data.v5State === state && isV5Mode(memoryV4ModeOf(owner));
+    const key = channelKey(session.id,owner === session ? '' : owner.id);
+    const busy = () => summaryJobs.has(key) || recallJobs.has(key);
+    if (!current()) return notify('记忆已变更，请刷新');
+    if (busy()) return notify('请先结束记忆任务');
+    if (!await window.showAppConfirm({title:'清空本分支 5.0',message:'清空文档、总纲并重置游标？',danger:true})) return;
+    if (!current() || busy()) return notify('记忆已变更，请刷新');
+    const next = withModeProgress(data,data.memoryState.mode,true);
+    next.v5State = createMemoryV5State();
+    if (state.customPrompts) next.v5State.customPrompts = state.customPrompts;
+    owner.memoryData = next;
+    if (!saveSession(session)) {
+      owner.memoryData = data;
+      return notify('保存失败，请重试');
+    }
+    refreshTokenMeter();
+    renderConsoleIfOpen();
+    notify('5.0 记忆已清空');
   }
 
   function renderV5Pane(session, data, documents) {
@@ -3570,7 +3632,10 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
       pane.querySelector('button').onclick = () => commit(next => { next.focus = focus.value.trim(); next.globalRules = rules.value.trim(); });
       return;
     }
-    pane.innerHTML = '<div class="ms-pane-foot">' + actionIcon('新建主题','M12 5v14M5 12h14','ms-v5-add') + '</div>';
+    pane.innerHTML = '<div class="ms-pane-foot">' +
+      actionIcon('清空本分支 5.0 记忆','M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7','ms-v5-clear') +
+      actionIcon('新建主题','M12 5v14M5 12h14','ms-v5-add') + '</div>';
+    pane.querySelector('#ms-v5-clear').onclick = () => clearV5Memory(session,owner,data,state);
     const groups = new Map(), cards = new Map(), incoming = v5Incoming(state.entities);
     function card(doc) {
       const node = document.createElement('details');
@@ -3702,6 +3767,8 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
       if (!await window.showAppConfirm({title:'重置记忆', message:'清空当前分支记忆？', danger:true})) return;
       if (memoryOwner(session) !== owner || owner.memoryData !== data) return;
       var restored = createMemoryData(data.memoryState.mode);
+      restored.inactiveProgress = data.inactiveProgress;
+      if (data.v5State) restored.v5State = data.v5State;
       restored.enabled = data.enabled;
       restored.overviewEnabled = data.overviewEnabled;
       restored.overviewEntry.enabled = data.overviewEnabled;
@@ -4300,14 +4367,16 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
       var nums = String(entry.floors || entry.name || '').match(/#\s*(\d+)/g) || [];
       return Math.max(Number(entry.endFloor) || 0, 0, ...nums.map(function (n) { return Number(n.replace(/\D/g, '')); }));
     }
-    if (data.summarizedFloorCursor <= total && !data.eventEntries.some(function (entry) { return eventEnd(entry) > total; })) return false;
-    var snapshots = data.snapshots.filter(function (item) { return Number.isInteger(item.cursor) && item.cursor <= total; });
+    const v5Active = isV5Mode(data.memoryState.mode);
+    if (data.summarizedFloorCursor <= total && (v5Active || !data.eventEntries.some(function (entry) { return eventEnd(entry) > total; }))) return false;
+    const isolated = withModeProgress(data,data.memoryState.mode);
+    var snapshots = isolated.snapshots.filter(function (item) { return Number.isInteger(item.cursor) && item.cursor <= total; });
     var target = snapshots.slice().sort(function (a, b) { return b.cursor - a.cursor || b.timestamp - a.timestamp; })[0];
     var restored = createMemoryData(data.memoryState.mode);
     restored.enabled = data.enabled;
     restored.overviewEnabled = data.overviewEnabled;
     restored.overviewEntry.enabled = data.overviewEnabled;
-    if (target) {
+    if (target && !v5Active) {
       restored.summarizedFloorCursor = target.cursor;
       restored.lastSummaryAt = target.timestamp || null;
       restored.overviewEntry.content = target.overview || '';
@@ -4321,15 +4390,22 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
       restored.memoryMode = normalizeMemoryMode(target.memoryState && target.memoryState.mode || target.memoryMode || data.memoryState.mode);
       restored.memoryState.mode = restored.memoryMode;
       var events = JSON.parse(JSON.stringify(data.eventEntries));
-      var targetIndex = data.snapshots.indexOf(target);
-      for (var i = data.snapshots.length - 1; i > targetIndex; i--) events = undoEventDelta(events, data.snapshots[i]);
+      var targetIndex = isolated.snapshots.indexOf(target);
+      for (var i = isolated.snapshots.length - 1; i > targetIndex; i--) events = undoEventDelta(events, isolated.snapshots[i]);
       var byId = new Map(events.map(function (entry) { return [entry.id, entry]; }));
       restored.eventEntries = (target.eventIdOrder || []).map(function (id) { return byId.get(id); }).filter(Boolean);
       if (target.memoryState && target.memoryState.events) {
         restored.events = sortedMemoryEvents(restored.memoryState);
         restored.eventEntries = [];
       }
-      restored.snapshots = JSON.parse(JSON.stringify(data.snapshots.slice(0, targetIndex + 1)));
+      restored.snapshots = JSON.parse(JSON.stringify(isolated.snapshots.slice(0, targetIndex + 1)));
+    }
+    if (v5Active) {
+      restored = {...isolated,snapshots,summarizedFloorCursor:target?.cursor || 0,
+        lastSummaryAt:target?.timestamp || null,v5State:target?.v5State ? deepCopy(target.v5State) : createMemoryV5State()};
+    } else {
+      restored.inactiveProgress = isolated.inactiveProgress;
+      if (data.v5State) restored.v5State = data.v5State;
     }
     var meta = getMeta(session, owner), previousMode = meta.memoryMode;
     meta.memoryMode = restored.memoryMode;
