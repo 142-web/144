@@ -956,7 +956,10 @@
     if (start < 0 || start >= end || (start && /[a-zA-Z0-9_@]/.test(input.value[start - 1]))) return;
     const query = input.value.slice(start + 1, end);
     if (/[@\r\n]/.test(query) || query.endsWith(' ')) return;
-    const matches = listSkills().filter(skill => skill.title.toLowerCase().includes(query.toLowerCase()));
+    const iteration = window.MyChatPromptSelfIter;
+    const builtin = iteration ? [{ title: iteration.mentionTitle, builtin: true }] : [];
+    const matches = [...builtin, ...listSkills().filter(skill => skill.title !== iteration?.mentionTitle)]
+      .filter(skill => skill.title.toLowerCase().includes(query.toLowerCase()));
     if (!matches.length) return;
     const popup = element('div', 'wf-mention'); popup.id = 'wf-mention-options'; popup.setAttribute('role', 'listbox');
     popup.setAttribute('aria-label', '匹配技能');
@@ -964,7 +967,7 @@
     matches.forEach((skill, index) => {
       const row = element('button', 'wf-row'); row.type = 'button'; row.tabIndex = -1;
       row.id = 'wf-mention-' + index; row.setAttribute('role', 'option');
-      row.append(element('span', 'wf-name', skill.title), badge(skill));
+      row.append(element('span', 'wf-name', skill.title), skill.builtin ? element('span', '', '内置') : badge(skill));
       row.onmousedown = event => event.preventDefault(); row.onclick = () => chooseMention(index);
       popup.append(row);
     });

@@ -4138,6 +4138,17 @@ body:not(.dark-mode) .plugin-dialogue-quote { color: #c2410c; }
 .psi-diff .psi-diff-rows { min-height: 0; max-height: 220px; }
 .psi-diff .diff-del, .psi-diff .diff-add { cursor: text; }
 .psi-diff .diff-del { text-decoration: line-through; }
+.psi-card:has(.psi-compare) { width: min(1050px, calc(100vw - 32px)); }
+.psi-change-group { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--border); }
+.psi-compare { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.psi-compare-pane { min-width: 0; border: 1px solid var(--border); border-radius: 6px; padding: 6px; }
+.psi-compare-row { display: grid; grid-template-columns: minmax(46px, 22%) minmax(0, 1fr); gap: 6px; margin: 4px 0; }
+.psi-gutter { color: var(--text-dim); border-right: 1px solid var(--border); padding-right: 4px; font-size: 11px; overflow-wrap: anywhere; user-select: none; }
+.psi-fragment, .psi-after-text { margin: 0; box-sizing: border-box; min-width: 0; width: 100%; font: inherit; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.psi-fragment { padding: 3px 5px; max-height: 320px; overflow: auto; }
+.psi-after-text { resize: vertical; background: var(--bg); color: inherit; border: 1px solid var(--border); border-radius: 4px; padding: 3px 5px; }
+.psi-gap { color: var(--text-dim); font-size: 11px; padding: 4px; border-block: 1px dashed var(--border); user-select: none; }
+@media (max-width: 600px) { .psi-compare { grid-template-columns: minmax(0, 1fr); } }
 .psi-toast-action {
   pointer-events: auto; margin-left: 8px; padding: 0; border: 0; background: none; color: inherit;
   font: inherit; text-decoration: underline; cursor: pointer;

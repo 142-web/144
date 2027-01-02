@@ -31,7 +31,7 @@
   var SESSIONS_KEY = 'mychat_sessions';      // 全部会话（数组）
   var STATE_STORAGE = { conferences: 'mychat_conferences', globalNotes: 'mychat_global_notes', agentConfig: 'mychat_agent_config', pinnedMessageIds: 'mychat_pinned_message_ids',
     workflows: 'mychat_workflows_v1', workflowGlobalMounts: 'mychat_workflows_global_mounts',
-    promptSelfIter: { config: 'mychat_prompt_self_iter_config', logs: 'mychat_prompt_self_iter_logs' } }; // 迭代配置和日志仅本机
+    promptSelfIter: { config: 'mychat_prompt_self_iter_config', logs: 'mychat_prompt_self_iter_logs', drafts: 'mychat_prompt_self_iter_drafts' } }; // 迭代数据仅本机
   var CURRENT_ID_KEY = 'mychat_current_id';  // 当前选中会话的 id
   var LAST_MODIFIED_KEY = 'mychat_last_modified'; // 全局最后修改时间戳（毫秒）
   var LAST_SYNCED_CLOUD_STAMP_KEY = 'mychat_last_synced_cloud_stamp'; // 本设备云端一致性基准，不云同步
@@ -1077,12 +1077,12 @@
     /* ---------- 预设库 / 会话操作（酒馆导入器等模块使用） ---------- */
 
     readPromptSelfIterStorage: function (field) {
-      if (field !== 'config' && field !== 'logs') return null;
+      if (!Object.hasOwn(STATE_STORAGE.promptSelfIter, field)) return null;
       try { return JSON.parse(localStorage.getItem(STATE_STORAGE.promptSelfIter[field])); }
       catch (_) { return null; }
     },
     writePromptSelfIterStorage: function (field, value) {
-      if (field !== 'config' && field !== 'logs') return false;
+      if (!Object.hasOwn(STATE_STORAGE.promptSelfIter, field)) return false;
       try { localStorage.setItem(STATE_STORAGE.promptSelfIter[field], JSON.stringify(value)); return true; }
       catch (_) { return false; }
     },
@@ -1097,6 +1097,10 @@
     // 工作台只经此桥提交；保存失败恢复旧内存，不伪报成功。
     applyPresetWorkbenchChanges: function (nextPresets, options) {
       if (!Array.isArray(nextPresets) || !nextPresets.length) return false;
+      if (options?.bindOnlyUnassignedSession) {
+        var bindSession = getSession(options.bindOnlyUnassignedSession);
+        if (!bindSession || getPresetById(bindSession.presetId)) return false;
+      }
       var previous = promptPresets, next = normalizePromptPresets(safeClone(nextPresets));
       if (!next.length) return false;
       var oldIds = new Set(previous.map(function (p) { return p.id; }));
@@ -1111,11 +1115,14 @@
         if (id !== s.presetId) { changed.push({ session: s, presetId: s.presetId }); s.presetId = id; }
       });
       var keys = changed.length ? [PROMPT_PRESETS_KEY, SESSIONS_KEY] : [PROMPT_PRESETS_KEY];
+      var iterDrafts = options && options.promptIterationDrafts;
+      if (Array.isArray(iterDrafts)) keys.push(STATE_STORAGE.promptSelfIter.drafts);
       var raw = keys.map(readStorageRaw);
       promptPresets = next;
       try {
         requireStorageWrite(writeStorageValue(PROMPT_PRESETS_KEY, next));
         if (changed.length) requireStorageWrite(writeStorageValue(SESSIONS_KEY, serializeSessions()));
+        if (Array.isArray(iterDrafts)) requireStorageWrite(MyChatBridge.writePromptSelfIterStorage('drafts', iterDrafts));
       } catch (error) {
         promptPresets = previous;
         changed.forEach(function (entry) { entry.session.presetId = entry.presetId; });
@@ -11200,8 +11207,11 @@
     }
     var baseLength = requestMessages.length;
     if (slots.length || pinned.text || memoryV4Injection || modeSystemText) requestMessages.forEach(function (msg) { delete msg._v4MainSystem; });
-    var promptIterPresetId = window.MyChatPromptSelfIter?.isEnabled?.() ? getSubChatPreset(session, todoOwner)?.id : '';
-    var transportTail = buildTransportTail(autoTitleTarget, memoryOptions && memoryOptions.inlineTodo, params.antiTruncateEnabled === true, promptIterPresetId);
+    var iter = window.MyChatPromptSelfIter;
+    var iterPresetId = getSubChatPreset(session, todoOwner)?.id || '';
+    var promptIterPresetId = !memoryOptions?.suppressAutoPromptIter && iterPresetId && iter?.isEnabled() && !iter.isBlocked?.(iterPresetId, session.id) ? iterPresetId : '';
+    var promptIterMode = memoryOptions?.manualPromptIter ? 'manual' : promptIterPresetId ? 'auto' : '';
+    var transportTail = buildTransportTail(autoTitleTarget, memoryOptions && memoryOptions.inlineTodo, params.antiTruncateEnabled === true, promptIterMode);
     if (transportTail) requestMessages.push(markPreviewSource(transportTail, 'transport_tail'));
     return {apiMessages:requestMessages, history:includedHistory, appendSlots:slotBase ? appendSlots : null, todoIndex:todoIndex, hasTodoBlock:!!todoText, transportTail:transportTail, promptIterPresetId:promptIterPresetId, memoryV4:memoryV4Injection && memoryV4Injection.metadata, injectedMemoryDocs:injectedMemoryDocs, systemPromptChars:mergedSystemPrompt.length + (modeSystemText ? modeSystemText.length : 0), prefillPrefix:prefillPrefix, triggeredEntryNames:triggeredEntryNames, triggeredEntries:triggeredEntryDetails, injectedEntries:ctxResult && ctxResult.injectedEntries || []};
   }
@@ -11262,10 +11272,19 @@
       autoTitleTarget = 'sub';
     }
 
-    var text = els.input.value.trim();
+    var rawUserText = els.input.value;
+    var text = rawUserText.trim();
     if (window.MyChatImageGenerator && window.MyChatImageGenerator.isDirectMode()) {
       if (text) await window.MyChatImageGenerator.handleDirectImageChat(text);
       return;
+    }
+    var iteration = window.MyChatPromptSelfIter;
+    var manualIter = iteration?.readMention(rawUserText);
+    if (manualIter) {
+      if (targetSubChat.parentSubChatId) return showToast('子任务不支持自迭代');
+      var iterTargetId = getSubChatPreset(session, targetSubChat)?.id || '';
+      if (iteration.isBlocked(iterTargetId, session.id)) return iteration.showBlocked();
+      text = manualIter.text || '请根据最近对话整理可复用的提示词要求。';
     }
     var attachmentsModule = window.MyChatAttachments;
     if (attachmentsModule && !attachmentsModule.beforeCommit()) return;
@@ -11308,6 +11327,8 @@
     var workflows = window.MyChatWorkflows;
     var turn = workflows?.prepareTurn(targetSubChat, text, targetMessages.filter(function (msg) { return msg.role === 'user'; }).length);
     var opts = { subChatId: targetSubChatId, targetMessages: targetMessages, workflowTurn: turn,
+      promptIterationTurn: { rawUserText: rawUserText, manual: !!manualIter, organize: !!manualIter?.organize,
+        presetId: getSubChatPreset(session, targetSubChat)?.id || '' },
       targetSubChat: targetSubChat, isFirstUserMessage: isFirstUserMessage,
       autoTitleTarget: autoTitleTarget, firstUserText: text || (attachments[0] && attachments[0].name) || '附件' };
     if (turn?.fixed.length || turn?.priority.length) await runWorkflowTurn(targetSession, opts, target, turn);
@@ -11453,6 +11474,16 @@
       }
     }
     var sourceUser = typeof opts.cutoffUserIndex === 'number' ? messages[opts.cutoffUserIndex] : null;
+    var iterFeature = window.MyChatPromptSelfIter;
+    if (iterFeature && sourceUser?.role === 'user' && (opts.promptIterationTurn || iterFeature.isEnabled())) {
+      var originSub = session.subChats?.find(function (sub) { return sub.id === subId; });
+      var originPresetId = getSubChatPreset(session, originSub)?.id || '';
+      if (!opts.promptIterationTurn) opts.promptIterationTurn = { presetId: originPresetId, manual: false };
+      opts.promptIterationTurn.evidence = iterFeature.captureEvidence(messages, opts.cutoffUserIndex,
+        opts.promptIterationTurn.rawUserText ?? sourceUser.content);
+      opts.promptIterationTurn.source = sourceUser;
+      opts.promptIterationTurn.sourceText = sourceUser.content;
+    }
     var run = { cancelled:false };
     var lastResult = { error: 'GENERATION_CANCELLED', content: '', msg: null, aborted: true };
     pendingReplyRuns.set(key, run);
@@ -11509,7 +11540,9 @@
     ];
     if (needTitle) lines.push('顺位 1：<chat_title>简短标题</chat_title>（不超过12个字，不带书名号或标点）。');
     if (inlineTodo) lines.push('顺位 2：新建或推进多步骤待办时，用 <todo_update>{"action":"replace","items":[{"text":"步骤内容","status":"pending"}]}</todo_update> 提交完整清单。严禁在正文回复中以 Markdown 复选框或其他任何文本形式手写待办清单，所有待办必须仅通过上述标签提交。任务全部完成或切换新话题时，用 <todo_update>{"action":"clear","items":[]}</todo_update> 清空。');
-    if (promptIter) lines.push('顺位 3：仅当用户明确提出长期要求，或明确给出了值得写入当前预设的可复用规则时，用 <prompt_iter>具体修改意图与要点</prompt_iter> 附上一条纯文本改稿指令。正文全部写完再输出；不要沉淀临时任务、敏感信息或助手自己的推断。无需修改时不输出该标签。');
+    if (promptIter) lines.push(promptIter === 'manual'
+      ? '顺位 3：用户已主动启动提示词自迭代。正常完成正文后，用 <prompt_iter>用户确认的要求、涉及楼层和改稿建议</prompt_iter> 提交一条纯文本建议；不判断是否启动，不编造长期偏好。证据不足时在尾注说明缺什么。'
+      : '顺位 3：仅当用户明确提出长期要求，或明确给出了值得写入当前预设的可复用规则时，用 <prompt_iter>具体修改意图与要点</prompt_iter> 附上一条纯文本改稿指令。正文全部写完再输出；不要沉淀临时任务、敏感信息或助手自己的推断。无需修改时不输出该标签。');
     if (antiTruncate) lines.push('顺位 ' + (promptIter ? 4 : 3) + '：<mychat_end/> 必须位于整条回复的绝对末尾，之后立即停止输出。');
     return { role: 'system', content: lines.join('\n') };
   }
@@ -12321,7 +12354,13 @@
     if (opts.workflowInstruction) workflowSlots.push({position:'before_last_user', content:'【本轮技能指令】\n' + opts.workflowInstruction});
     var sentSources = new WeakMap();
     var sentSnapshot = {workflow:[], tools:new Map(), skills:new Map()};
-    var assembled = assembleRequestContext(session, targetMessages, params, cutoffUserIndex, summarizedFloorCursor, preparedPreset, retrievalTriggers, retrievalBookId, targetSubChatId, autoTitleTarget, {workflowSlots:workflowSlots, extraRecallIds:opts.extraRecallIds, forbidFurtherRecall:opts.forbidFurtherRecall, modeSystemText:modeSystemText, inlineTodo:inlineTodo}, sentSources);
+    var iterTurn = opts.promptIterationTurn;
+    var manualIterBlocked = !!(iterTurn?.manual && window.MyChatPromptSelfIter?.isBlocked(iterTurn.presetId, session.id));
+    if (manualIterBlocked) window.MyChatPromptSelfIter.showBlocked();
+    var manualPromptIter = !!(iterTurn?.manual && (activePreset?.id || '') === iterTurn.presetId && !manualIterBlocked);
+    var suppressAutoPromptIter = !!(!iterTurn?.evidence || iterTurn.manual || iterTurn.presetId !== (activePreset?.id || '') ||
+      opts.regenerate || opts.swipeBranch || opts.reuseIndex >= 0);
+    var assembled = assembleRequestContext(session, targetMessages, params, cutoffUserIndex, summarizedFloorCursor, preparedPreset, retrievalTriggers, retrievalBookId, targetSubChatId, autoTitleTarget, {workflowSlots:workflowSlots, extraRecallIds:opts.extraRecallIds, forbidFurtherRecall:opts.forbidFurtherRecall, modeSystemText:modeSystemText, inlineTodo:inlineTodo, manualPromptIter:manualPromptIter, suppressAutoPromptIter:suppressAutoPromptIter}, sentSources);
     // 以冻结子对话实际注入结果为启用凭证，普通对话和旧模式绝不进入拦截器。
     var v4RecallEnabled = !!assembled.memoryV4 && !!window.MyChatMemorySummary &&
       window.MyChatMemorySummary.isV4Mode(assembled.memoryV4.memoryMode);
@@ -12542,7 +12581,7 @@
         if (assembled.transportTail) {
           var tailIndex = wireMessages.indexOf(assembled.transportTail);
           if (tailIndex >= 0) wireMessages.splice(tailIndex, 1);
-          var wireTail = retryCount > 0 ? buildTransportTail(false, inlineTodo, true, assembled.promptIterPresetId) : assembled.transportTail;
+          var wireTail = retryCount > 0 ? buildTransportTail(false, inlineTodo, true, manualPromptIter ? 'manual' : assembled.promptIterPresetId ? 'auto' : '') : assembled.transportTail;
           sentSources.set(wireTail, 'transport_tail');
           wireMessages.push(wireTail);
         }
@@ -13089,7 +13128,7 @@
         // 排除本轮占位消息及后续楼层，绝不把哨兵回灌给主 AI。
         var v4History = targetMessages.slice(0, targetMessages.indexOf(assistantMsg));
         assembled = assembleRequestContext(session, v4History, params, cutoffUserIndex, summarizedFloorCursor, preparedPreset, retrievalTriggers, retrievalBookId, targetSubChatId, autoTitleTarget,
-          {workflowSlots:workflowSlots, extraRecallIds:v4ExtraRecallIds, forbidFurtherRecall:v4RecallDepth > 0, modeSystemText:modeSystemText, inlineTodo:inlineTodo}, sentSources);
+          {workflowSlots:workflowSlots, extraRecallIds:v4ExtraRecallIds, forbidFurtherRecall:v4RecallDepth > 0, modeSystemText:modeSystemText, inlineTodo:inlineTodo, manualPromptIter:manualPromptIter, suppressAutoPromptIter:suppressAutoPromptIter}, sentSources);
         requestMessages = assembled.apiMessages.concat(agentMessages);
         originalRequestMessages = requestMessages.slice();
         prefillPrefix = assembled.prefillPrefix;
@@ -13341,12 +13380,22 @@
       }
       flushSave();
       touchLastModified(); // AI 回复完成属于全局修改，刷新同步时间戳
-      var iterPresetId = assembled.promptIterPresetId;
-      if (finalTransport.promptIter && iterPresetId && !task.error && !task.controller.signal.aborted &&
+      var iterPresetId = manualPromptIter ? iterTurn.presetId : assembled.promptIterPresetId;
+      var iterSource = targetMessages[cutoffUserIndex];
+      if ((manualPromptIter || (!iterTurn?.manual && finalTransport.promptIter && iterPresetId)) && !task.error && !task.controller.signal.aborted &&
           getSession(session.id) === targetSession && targetSub === targetSubChat && String(responseMsg.content || '').trim() &&
-          getSubChatMessages(session, targetSubChatId) === targetMessages && getSubChatPreset(session, targetSub)?.id === iterPresetId) {
+          getSubChatMessages(session, targetSubChatId) === targetMessages && (getSubChatPreset(session, targetSub)?.id || '') === iterPresetId &&
+          iterSource?.role === 'user' && iterTurn && iterSource === iterTurn.source &&
+          iterSource.content === iterTurn.sourceText && !iterTurn.dispatched) {
+        iterTurn.dispatched = true;
+        var iterFeature = window.MyChatPromptSelfIter;
         Promise.resolve().then(function () {
-          return window.MyChatPromptSelfIter?.enqueue({ presetId: iterPresetId, sessionId: session.id, instruction: finalTransport.promptIter });
+          return iterFeature?.enqueue({ presetId: iterPresetId, sessionId: session.id, manual: manualPromptIter,
+            organize: manualPromptIter && iterTurn.organize, instruction: finalTransport.promptIter, evidence: iterTurn.evidence,
+            valid: function () { return getSession(session.id) === targetSession && session.subChats.includes(targetSubChat) &&
+              getSubChatMessages(session, targetSubChatId) === targetMessages && targetMessages[cutoffUserIndex] === iterSource &&
+              iterSource.content === iterTurn.sourceText &&
+              (getSubChatPreset(session, targetSubChat)?.id || '') === iterPresetId; } });
         }).catch(function () { console.warn('提示词迭代未能执行'); });
       }
 
