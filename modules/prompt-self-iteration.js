@@ -29,7 +29,7 @@
     result.providerId = result.providerId.trim();
     result.modelId = result.modelId.trim();
     result.toastDurationSec = Number.isFinite(result.toastDurationSec)
-      ? Math.min(2147483, Math.max(1, result.toastDurationSec)) : defaults.toastDurationSec;
+      ? Math.min(30, Math.max(2, Math.round(result.toastDurationSec))) : defaults.toastDurationSec;
     return result;
   }
 
@@ -191,6 +191,17 @@
 
   function notify(text, config) {
     host.showToast(text, null, { dismissible: true, durationMs: config.toastAutoDismiss ? config.toastDurationSec * 1000 : null });
+    if (typeof document === 'undefined') return;
+    const toast = document.getElementById('mychat-dismissible-toast');
+    const close = toast?.querySelector('button');
+    if (!close) return;
+    const action = ui('button', 'psi-toast-action', '查看记录');
+    action.type = 'button';
+    action.addEventListener('click', () => {
+      close.click();
+      openManager();
+    });
+    toast.insertBefore(action, close);
   }
 
   // 同一预设的迭代和回退共用一条队列；不同预设可并行，提交前重读全库。
@@ -232,6 +243,7 @@
       log.summary = summary.trim();
     } catch (error) { log.summary = error?.message || '迭代失败'; }
     const logged = host.writePromptSelfIterStorage('logs', [log, ...getLogs()].slice(0, 50));
+    if (logged && manager && !manager.overlay.hidden) renderLogs();
     notify(!logged ? '迭代日志保存失败' : log.status === 'error' ? '提示词迭代失败' :
       log.changes.length ? '提示词已更新' : '提示词无变更', config);
     return clone(log);
@@ -260,6 +272,329 @@
       notify(ok ? '提示词已回退' : '提示词回退失败', getConfig());
       return ok;
     });
+  }
+
+  let manager, promptModal;
+  let expandedLogId = null;
+  let rollbackPending = false;
+  const icons = {
+    close: 'M6 6l12 12M18 6 6 18',
+    diff: 'M4 4h16v16H4zM12 4v16M7 12h2m6 0h3m-1.5-1.5v3',
+    rollback: 'M9 5l-5 5 5 5M4 10h10a5 5 0 0 1 0 10h-3'
+  };
+
+  function ui(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function iconButton(label, icon, className = 'psi-icon-btn') {
+    const button = ui('button', className);
+    button.type = 'button';
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.innerHTML = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${icons[icon]}"/></svg>`;
+    return button;
+  }
+
+  function createModal(id, title, onClose) {
+    const overlay = ui('div', 'modal modal-overlay ui-modal-overlay psi-modal hidden');
+    overlay.id = id;
+    overlay.hidden = true;
+    const card = ui('section', 'ui-modal-card psi-card');
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-modal', 'true');
+    card.setAttribute('aria-labelledby', `${id}-title`);
+    const header = ui('header', 'ui-modal-header');
+    const heading = ui('h2', '', title);
+    heading.id = `${id}-title`;
+    const close = iconButton('关闭', 'close', 'ui-modal-close');
+    header.append(heading, close);
+    card.append(header);
+    overlay.append(card);
+    close.addEventListener('click', onClose);
+    let pointer = null;
+    let releaseOnBackdrop = false;
+    overlay.addEventListener('pointerdown', event => {
+      pointer = event.isPrimary && event.button === 0 && event.target === overlay ? event.pointerId : null;
+      releaseOnBackdrop = false;
+    });
+    overlay.addEventListener('pointerup', event => {
+      // 触屏可能隐式捕获指针，以实际松手位置为准。
+      releaseOnBackdrop = pointer === event.pointerId &&
+        document.elementFromPoint(event.clientX, event.clientY) === overlay;
+      pointer = null;
+    });
+    overlay.addEventListener('pointercancel', () => { pointer = null; releaseOnBackdrop = false; });
+    overlay.addEventListener('click', event => {
+      if (event.target === overlay && releaseOnBackdrop && event.detail > 0) onClose();
+      releaseOnBackdrop = false;
+    });
+    document.body.append(overlay);
+    return { overlay, card, close };
+  }
+
+  function toggleModal(modal, open) {
+    modal.overlay.hidden = !open;
+    modal.overlay.classList.toggle('hidden', !open);
+    modal.overlay.classList.toggle('show', open);
+  }
+
+  function textButton(label, action) {
+    const button = ui('button', 'psi-text-btn', label);
+    button.type = 'button';
+    button.addEventListener('click', action);
+    return button;
+  }
+
+  function configSwitch(label) {
+    const wrapper = ui('label', 'ui-switch ui-switch-sm');
+    const input = ui('input');
+    input.type = 'checkbox';
+    input.setAttribute('aria-label', label);
+    wrapper.append(input, ui('span', 'ui-switch-track'));
+    const row = ui('div', 'psi-field');
+    row.append(ui('span', '', label), wrapper);
+    return { row, input };
+  }
+
+  function closePrompt() {
+    toggleModal(promptModal, false);
+    manager.card.inert = false;
+    manager.promptButton.focus();
+  }
+
+  function openPrompt() {
+    if (!promptModal) {
+      promptModal = createModal('psi-prompt-modal', '后台提示词', closePrompt);
+      const body = ui('div', 'psi-body');
+      const input = ui('textarea', 'psi-prompt-input');
+      input.setAttribute('aria-label', '后台提示词');
+      const actions = ui('div', 'psi-prompt-actions');
+      function persist(text) {
+        if (!saveConfig({ customSystemPrompt: text })) {
+          host.showToast('提示词保存失败');
+          return;
+        }
+        input.value = effectivePrompt(getConfig());
+        host.showToast(text ? '提示词已保存' : '默认词已恢复');
+      }
+      actions.append(textButton('恢复默认', () => persist('')), textButton('保存', () => {
+        const text = input.value.trim();
+        persist(text === defaultPrompt ? '' : text);
+      }));
+      body.append(input, actions);
+      promptModal.card.append(body);
+      promptModal.input = input;
+    }
+    promptModal.input.value = effectivePrompt(getConfig());
+    manager.card.inert = true;
+    toggleModal(promptModal, true);
+    promptModal.close.focus();
+  }
+
+  function selectedModel(config) {
+    return config.providerId && config.modelId ? JSON.stringify([config.providerId, config.modelId]) : '';
+  }
+
+  function renderModels(select, config) {
+    const follow = ui('option', '', '跟随主模型');
+    follow.value = '';
+    select.replaceChildren(follow);
+    for (const provider of host.getProviders()) {
+      if (!provider.models?.length) continue;
+      const group = ui('optgroup');
+      group.label = provider.name || provider.id;
+      for (const model of provider.models) {
+        const option = ui('option', '', model.name || model.id);
+        option.value = JSON.stringify([provider.id, model.id]);
+        group.append(option);
+      }
+      select.append(group);
+    }
+    const value = selectedModel(config);
+    select.value = value;
+    if (value && select.selectedIndex === -1) {
+      const missing = ui('option', '', '所选模型不可用');
+      missing.value = value;
+      missing.disabled = true;
+      select.append(missing);
+      select.value = value;
+    }
+  }
+
+  function createManager() {
+    const modal = createModal('psi-manager-modal', '提示词自迭代', closeManager);
+    const body = ui('div', 'psi-body');
+    const configBox = ui('div', 'psi-config');
+    const enabled = configSwitch('总开关');
+    const auto = configSwitch('自动消失');
+    const model = ui('select');
+    const modelRow = ui('label', 'psi-field');
+    modelRow.append(ui('span', '', '后台模型'), model);
+    const duration = ui('input');
+    Object.assign(duration, { type: 'number', min: '2', max: '30', step: '1' });
+    const secondsRow = ui('label', 'psi-field');
+    secondsRow.append(ui('span', '', '停留秒数'), duration);
+    const promptButton = textButton('查看提示词', openPrompt);
+    configBox.append(enabled.row, modelRow, auto.row, secondsRow, promptButton);
+    const logs = ui('div', 'psi-logs');
+    body.append(configBox, ui('h3', 'psi-logs-title', '修改记录'), logs);
+    modal.card.append(body);
+    Object.assign(modal, { body, logs, promptButton, enabled: enabled.input, auto: auto.input, model, duration });
+    function persist(patch) {
+      if (!saveConfig(patch)) host.showToast('设置保存失败');
+      syncManagerConfig();
+    }
+    modal.enabled.addEventListener('change', () => persist({ enabled: modal.enabled.checked }));
+    modal.auto.addEventListener('change', () => persist({ toastAutoDismiss: modal.auto.checked }));
+    model.addEventListener('change', () => {
+      const [providerId, modelId] = model.value ? JSON.parse(model.value) : ['', ''];
+      persist({ providerId, modelId });
+    });
+    duration.addEventListener('change', () => {
+      if (!duration.disabled && Number.isFinite(duration.valueAsNumber)) persist({ toastDurationSec: duration.valueAsNumber });
+      else syncManagerConfig();
+    });
+    return modal;
+  }
+
+  function syncManagerConfig() {
+    const config = getConfig();
+    manager.enabled.checked = config.enabled;
+    manager.auto.checked = config.toastAutoDismiss;
+    manager.duration.value = config.toastDurationSec;
+    manager.duration.disabled = !config.toastAutoDismiss;
+    manager.model.value = selectedModel(config);
+  }
+
+  function openManager() {
+    host.closeComposerPanels();
+    if (!manager) manager = createManager();
+    if (!manager.overlay.hidden) { renderLogs(); return; }
+    renderModels(manager.model, getConfig());
+    syncManagerConfig();
+    renderLogs();
+    toggleModal(manager, true);
+    manager.close.focus();
+  }
+
+  function closeManager() {
+    toggleModal(manager, false);
+    const entry = document.getElementById('open-prompt-self-iter-btn');
+    (entry?.closest('[hidden]') ? document.getElementById('input-toolbox-btn') : entry)?.focus();
+  }
+
+  function renderDiff(changes) {
+    const content = ui('div', 'psi-diff');
+    for (const change of changes) {
+      const section = ui('section');
+      section.append(ui('h4', 'psi-diff-title', `${change.action === 'add' ? '新增模块' : '局部修改'} · ${change.moduleName}`));
+      const rows = ui('div', 'pw-diff-rows psi-diff-rows');
+      function appendPart(type, text) {
+        if (!text) return;
+        rows.append(type === 'same' ? document.createTextNode(text) : ui('span', `diff-${type}`, text));
+      }
+      const result = window.MyChatPresetWorkbench.diffTexts(change.before, change.after);
+      for (const row of result.rows) {
+        if (row.kind === 'same') appendPart('same', row.right);
+        else if (row.parts) {
+          for (const part of row.parts) {
+            if (part.type === 'same') appendPart('same', part.right);
+            else { appendPart('del', part.left); appendPart('add', part.right); }
+          }
+        } else { appendPart('del', row.left); appendPart('add', row.right); }
+      }
+      section.append(rows);
+      content.append(section);
+    }
+    return content;
+  }
+
+  async function confirmRollback(logId) {
+    if (rollbackPending) return;
+    rollbackPending = true;
+    try {
+      if (await window.showAppConfirm({ title: '回退预设', message: '将恢复快照中的全部模块。', danger: true })) {
+        await rollbackLog(logId);
+      }
+    } finally {
+      rollbackPending = false;
+      if (!manager.overlay.hidden) renderLogs();
+    }
+  }
+
+  function renderLogs() {
+    const logs = getLogs().filter(record).sort((a, b) => b.createdAt - a.createdAt);
+    const presets = new Map(host.getPromptPresets().map(preset => [preset.id, preset]));
+    const list = document.createDocumentFragment();
+    let focusedReplacement;
+    if (!logs.length) list.append(ui('p', 'psi-empty', '暂无记录'));
+    if (!logs.some(log => log.id === expandedLogId)) expandedLogId = null;
+    function preserveFocus(button, log) {
+      button.dataset.logId = log.id;
+      const active = document.activeElement;
+      if (active?.dataset.logId === button.dataset.logId && active.title === button.title) focusedReplacement = button;
+    }
+    for (const log of logs) {
+      const success = log.status === 'success';
+      const item = ui('article', 'psi-log');
+      const header = ui('div', 'psi-log-head');
+      const time = ui('time', 'psi-log-time', new Date(log.createdAt).toLocaleString('zh-CN', { hour12: false }));
+      const state = ui('span', `psi-state ${success ? 'is-success' : 'is-error'}`, success ? '成功' : '失败');
+      const actions = ui('div', 'psi-log-actions');
+      header.append(time, state, actions);
+      item.append(header, ui('strong', 'psi-log-name', log.presetName || '未知预设'),
+        ui('p', 'psi-log-summary', log.summary || '无变更摘要'));
+      if (Array.isArray(log.changes) && log.changes.length) {
+        const diff = iconButton('查看差异', 'diff');
+        const expanded = expandedLogId === log.id;
+        diff.setAttribute('aria-expanded', String(expanded));
+        diff.addEventListener('click', () => {
+          expandedLogId = expanded ? null : log.id;
+          renderLogs();
+        });
+        preserveFocus(diff, log);
+        actions.append(diff);
+        if (expanded) item.append(renderDiff(log.changes));
+      }
+      if (success && log.snapshotId && presets.get(log.presetId)?.snapshots?.some(snapshot =>
+        snapshot?.id === log.snapshotId && Array.isArray(snapshot.modules))) {
+        const rollback = iconButton('一键回退', 'rollback');
+        rollback.addEventListener('click', () => confirmRollback(log.id));
+        preserveFocus(rollback, log);
+        actions.append(rollback);
+      }
+      list.append(item);
+    }
+    const scrollTop = manager.body.scrollTop;
+    manager.logs.replaceChildren(list);
+    manager.body.scrollTop = scrollTop;
+    focusedReplacement?.focus({ preventScroll: true });
+  }
+
+  if (typeof document !== 'undefined') {
+    document.getElementById('open-prompt-self-iter-btn')?.addEventListener('click', openManager);
+    window.addEventListener('keydown', event => {
+      if (!manager || manager.overlay.hidden || event.isComposing) return;
+      const editing = promptModal && !promptModal.overlay.hidden;
+      if (event.key === 'Tab') {
+        const card = (editing ? promptModal : manager).card;
+        const controls = [...card.querySelectorAll('button:not(:disabled), input:not(:disabled), select, textarea')];
+        const edge = event.shiftKey ? controls.at(0) : controls.at(-1);
+        if (!card.contains(document.activeElement) || document.activeElement === edge) {
+          event.preventDefault();
+          (event.shiftKey ? controls.at(-1) : controls.at(0))?.focus();
+        }
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (editing) closePrompt();
+        else closeManager();
+      }
+    }, true);
   }
 
   window.MyChatPromptSelfIter = Object.freeze({ getConfig, saveConfig, isEnabled,
