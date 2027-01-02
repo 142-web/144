@@ -4096,7 +4096,7 @@ body:not(.dark-mode) .plugin-dialogue-quote { color: #c2410c; }
 
 /* 提示词自迭代：仅补充尺寸、层级与内容布局。 */
 .modal.psi-modal { z-index: 66; }
-.modal.psi-modal#psi-prompt-modal { z-index: 67; }
+.modal.psi-modal:is(#psi-prompt-modal, #psi-standalone-modal) { z-index: 67; }
 .modal.psi-modal[hidden] { display: none; }
 .psi-card { width: min(620px, calc(100vw - 32px)); }
 .psi-card .ui-modal-header h2 { font-size: 16px; }
@@ -4117,6 +4117,12 @@ body:not(.dark-mode) .plugin-dialogue-quote { color: #c2410c; }
   display: block; box-sizing: border-box; width: 100%; height: min(42dvh, 320px); min-height: 72px; padding: 8px;
   font: 13px/1.55 ui-monospace, Consolas, monospace; resize: vertical;
 }
+.psi-standalone-form { display: grid; gap: 8px; }
+.psi-standalone-form .psi-prompt-input { height: min(24dvh, 180px); }
+.psi-standalone-form .psi-prompt-input:last-of-type { height: min(15dvh, 105px); }
+.psi-standalone-form .psi-prompt-input[hidden] { display: none; }
+.psi-standalone-form + [role="status"] { margin-block: 8px; }
+.psi-icon-btn:disabled { opacity: .5; cursor: default; }
 .psi-prompt-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
 .psi-logs-title { font-size: 14px; margin: 14px 0 8px; }
 .psi-logs, .psi-diff { display: grid; gap: 8px; }

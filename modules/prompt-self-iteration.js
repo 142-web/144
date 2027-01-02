@@ -270,7 +270,10 @@
     const { provider, model } = target;
     const endpoint = host.buildChatUrl(provider.baseUrl);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 120000);
+    const cancel = () => controller.abort();
+    if (task.signal?.aborted) throw new Error('请求已取消');
+    task.signal?.addEventListener('abort', cancel, { once: true });
+    const timer = setTimeout(cancel, 120000);
     try {
       const send = window.MyChatProviders ? window.MyChatProviders.fetch.bind(null, provider) : window.fetch.bind(window);
       const response = await send(endpoint, { method: 'POST', signal: controller.signal,
@@ -285,10 +288,20 @@
       if (choice?.finish_reason === 'length') throw new Error('后台结果已截断');
       return choice?.message?.content;
     } catch (error) {
+      if (task.signal?.aborted) throw new Error('请求已取消');
       if (controller.signal.aborted) throw new Error('后台请求超时');
       if (error.name === 'TypeError' || error.name === 'SyntaxError') throw new Error('后台模型响应无效');
       throw error;
-    } finally { clearTimeout(timer); }
+    } finally {
+      clearTimeout(timer);
+      task.signal?.removeEventListener('abort', cancel);
+    }
+  }
+
+  async function generateChanges(config, task, modules, request, mode) {
+    const value = parseResult(await requestResult(config, task, request.detail, mode));
+    const groups = planResult(modules, request.blocks, value, mode);
+    return { value, groups, preview: applyGroups(modules, groups, mode, true) };
   }
 
   function notify(text, config) {
@@ -347,13 +360,11 @@
       const preset = host.getPromptPresets().find(item => item.id === presetId);
       if (presetId && !preset) throw new Error('目标预设已失效');
       const modules = preset?.modules || [];
-      const { blocks, detail } = buildBlockRequest(modules);
-      if (!manual && !blocks.size) return null;
-      const mode = manual && (!preset || !blocks.size) ? 'create' : manual && task.organize ? 'organize' : 'patch';
-      const value = parseResult(await requestResult(config, task, detail, mode));
-      const groups = planResult(modules, blocks, value, mode);
+      const request = buildBlockRequest(modules);
+      if (!manual && !request.blocks.size) return null;
+      const mode = manual && (!preset || !request.blocks.size) ? 'create' : manual && task.organize ? 'organize' : 'patch';
       // 两阶段验证：先核对模型输出是否能预演，再检查期间是否发生了外部更新。
-      const preview = applyGroups(modules, groups, mode, true);
+      const { value, groups, preview } = await generateChanges(config, task, modules, request, mode);
       const nextPresets = host.getPromptPresets();
       const current = nextPresets.find(item => item.id === presetId);
       if (task.valid?.() === false || (preset && (!current || !same(current.modules, modules)))) throw new Error('预设或会话已变更');
@@ -387,6 +398,63 @@
     if (!task?.sessionId || !task.evidence || (!task.manual && (!isEnabled() || !nonempty(task.presetId) || !nonempty(task.instruction)))) return Promise.resolve(null);
     const queued = { ...task, presetId: task.presetId || '', evidence: clone(task.evidence) };
     return serial(queueKey(queued.presetId, queued.sessionId), () => iterate(queued));
+  }
+
+  async function runStandalone(presetId, source, requirement, signal) {
+    if (!nonempty(requirement) || (!presetId && !nonempty(source))) throw new Error('请填提示词和修改要求');
+    const preset = presetId ? host.getPromptPresets().find(item => item.id === presetId) : {
+      id: makeId(), name: '新提示词预设', snapshots: [], modules: [
+        { id: makeId(), name: '原始提示词', content: source, roleType: 'system', enabled: true }
+      ]
+    };
+    if (!preset) throw new Error('目标预设已失效');
+    const config = getConfig();
+    const request = buildBlockRequest(preset.modules);
+    const organize = /整理|精简|去重|归类|合并|重组|重构|规整|重写/.test(requirement);
+    const mode = !request.blocks.size ? 'create' : !presetId || organize ? 'organize' : 'patch';
+    const task = { manual: true, signal, evidence: { current: { text: requirement }, history: [] } };
+    function checkTarget() {
+      if (signal.aborted) throw new Error('请求已取消');
+      if (!presetId) return;
+      if (isBlocked(presetId)) throw new Error('请先处理该预设的待审草稿');
+      const current = host.getPromptPresets().find(item => item.id === presetId);
+      if (!current || !same(current.modules, preset.modules)) throw new Error('目标预设已变更，请重新发送');
+    }
+    return serial(queueKey(preset.id), async () => {
+      checkTarget();
+      const { value, groups, preview } = await generateChanges(config, task, preset.modules, request, mode);
+      checkTarget();
+      return { preset, isNew: !presetId, created: false, mode, summary: value.summary.trim(), groups: preview.changes.length ? groups : [] };
+    });
+  }
+
+  function resolveStandalone(draft, groupId, accept, signal) {
+    return serial(queueKey(draft.preset.id), () => {
+      if (signal.aborted) return false;
+      const groups = draft.groups.filter(group => pending(group) && (!groupId || group.id === groupId));
+      if (!groups.length) return false;
+      if (accept) {
+        const presets = host.getPromptPresets();
+        let preset = presets.find(item => item.id === draft.preset.id);
+        const firstCreate = draft.isNew && !draft.created;
+        if (firstCreate ? !!preset : !preset) throw new Error('目标预设已变更');
+        if (isBlocked(draft.preset.id)) throw new Error('请先处理该预设的待审草稿');
+        if (firstCreate) preset = clone(draft.preset);
+        const { modules, changes } = applyGroups(preset.modules, groups, draft.mode);
+        if (changes.length) {
+          const snapshotId = firstCreate ? '' : addSnapshot(preset);
+          preset.modules = modules;
+          if (firstCreate) presets.push(preset);
+          if (!host.applyPresetWorkbenchChanges(presets)) throw new Error('预设保存失败');
+          draft.created = true;
+          writeLog({ id: makeId(), createdAt: Date.now(), presetId: preset.id, presetName: preset.name,
+            status: 'success', summary: groups.map(group => group.title).join('；'), snapshotId, changes, groups });
+        }
+      }
+      groups.forEach(group => { group.status = accept ? 'applied' : 'rejected'; });
+      refreshManager();
+      return true;
+    });
   }
 
   function updateDraftText(draftId, groupId, index, text) {
@@ -463,7 +531,7 @@
     });
   }
 
-  let manager, promptModal;
+  let manager, promptModal, standalone;
   let expandedLogId = null;
   const expandedDrafts = new Set();
   let rollbackPending = false;
@@ -473,6 +541,7 @@
     apply: 'M4 12l5 5L20 6',
     applyAll: 'm2 12 5 5L18 6m-6 11L23 6',
     diff: 'M4 4h16v16H4zM12 4v16M7 12h2m6 0h3m-1.5-1.5v3',
+    send: 'M22 2 9 15m13-13-7 20-6-7-7-6z',
     rollback: 'M9 5l-5 5 5 5M4 10h10a5 5 0 0 1 0 10h-3'
   };
 
@@ -632,12 +701,13 @@
     const secondsRow = ui('label', 'psi-field');
     secondsRow.append(ui('span', '', '停留秒数'), duration);
     const promptButton = textButton('查看提示词', openPrompt);
-    configBox.append(enabled.row, modelRow, auto.row, secondsRow, promptButton);
+    const standaloneButton = textButton('独立迭代', openStandalone);
+    configBox.append(enabled.row, modelRow, auto.row, secondsRow, promptButton, standaloneButton);
     const logs = ui('div', 'psi-logs');
     const drafts = ui('div', 'psi-logs');
     body.append(configBox, drafts, ui('h3', 'psi-logs-title', '修改记录'), logs);
     modal.card.append(body);
-    Object.assign(modal, { body, logs, drafts, promptButton, enabled: enabled.input, auto: auto.input, model, duration });
+    Object.assign(modal, { body, logs, drafts, promptButton, standaloneButton, enabled: enabled.input, auto: auto.input, model, duration });
     function persist(patch) {
       if (!saveConfig(patch)) host.showToast('设置保存失败');
       syncManagerConfig();
@@ -730,6 +800,142 @@
     }
     item.append(grid);
     return item;
+  }
+
+  function closeStandalone() {
+    const modal = standalone;
+    standalone = null;
+    modal.controller.abort();
+    modal.overlay.remove();
+    manager.card.inert = false;
+    manager.standaloneButton.focus();
+  }
+
+  function openStandalone() {
+    if (standalone) return;
+    const modal = standalone = createModal('psi-standalone-modal', '独立迭代', closeStandalone);
+    const controller = modal.controller = new AbortController();
+    const body = ui('div', 'psi-body');
+    const form = ui('form', 'psi-standalone-form');
+    const target = ui('select');
+    const targetRow = ui('label', 'psi-field');
+    targetRow.append(ui('span', '', '目标预设'), target);
+    target.append(ui('option', '', '粘贴新提示词'));
+    target.options[0].value = '';
+    for (const preset of host.getPromptPresets()) {
+      const option = ui('option', '', preset.name);
+      option.value = preset.id;
+      target.append(option);
+    }
+    const source = ui('textarea', 'psi-prompt-input');
+    const requirement = ui('textarea', 'psi-prompt-input');
+    for (const [input, label] of [[source, '原始提示词'], [requirement, '修改要求']]) {
+      input.placeholder = label;
+      input.setAttribute('aria-label', label);
+    }
+    requirement.required = true;
+    const send = iconButton('发送迭代请求', 'send');
+    send.type = 'submit';
+    const actions = ui('div', 'psi-prompt-actions');
+    actions.append(send);
+    const status = ui('p', 'psi-log-summary');
+    status.setAttribute('role', 'status');
+    const results = ui('div', 'psi-logs');
+    form.append(targetRow, source, requirement, actions);
+    body.append(form, status, results);
+    modal.card.append(body);
+    let draft = null, busy = false;
+
+    function syncForm() {
+      const locked = busy || !!draft?.groups.some(pending);
+      source.hidden = !!target.value;
+      source.required = !source.hidden;
+      source.disabled = locked || source.hidden;
+      target.disabled = requirement.disabled = send.disabled = locked;
+    }
+
+    async function decide(groupId, accept) {
+      if (busy) return;
+      busy = true;
+      const controls = [...results.querySelectorAll('button, textarea')];
+      controls.forEach(control => { control.disabled = true; });
+      try {
+        if (await resolveStandalone(draft, groupId, accept, controller.signal) && standalone === modal) {
+          status.textContent = accept ? '已确认修改' : '已拒绝';
+          if (draft.created) {
+            if (![...target.options].some(option => option.value === draft.preset.id)) {
+              const option = ui('option', '', draft.preset.name);
+              option.value = draft.preset.id;
+              target.append(option);
+            }
+            target.value = draft.preset.id;
+          }
+          renderReview();
+          (results.querySelector('button') || modal.close).focus({ preventScroll: true });
+        }
+      } catch (error) { status.textContent = error.message || '修改处理失败'; }
+      finally {
+        busy = false;
+        controls.forEach(control => { control.disabled = false; });
+        syncForm();
+      }
+    }
+
+    function reviewActions(groupId) {
+      const row = ui('div', 'psi-prompt-actions');
+      const apply = iconButton(groupId ? '应用这块' : '一键应用待审改动', groupId ? 'apply' : 'applyAll');
+      const reject = iconButton(groupId ? '拒绝这块' : '拒绝全部待审改动', 'close');
+      apply.onclick = () => decide(groupId, true);
+      reject.onclick = () => decide(groupId, false);
+      row.append(apply, reject);
+      return row;
+    }
+
+    function renderReview() {
+      results.replaceChildren(ui('strong', 'psi-log-name', draft.preset.name), ui('p', 'psi-log-summary', draft.summary));
+      if (draft.groups.some(pending)) results.append(reviewActions(''));
+      for (const group of draft.groups) {
+        if (!pending(group)) {
+          results.append(ui('p', 'psi-log-summary', `${group.status === 'applied' ? '已应用' : '已拒绝'} · ${group.title}`));
+          continue;
+        }
+        const block = displayGroup(group, draft.groups, (index, input) => { group.parts[index].text = input.value; });
+        block.append(reviewActions(group.id));
+        results.append(block);
+      }
+    }
+
+    target.addEventListener('change', syncForm);
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (busy || draft?.groups.some(pending)) return;
+      if (!requirement.value.trim() || (!target.value && !source.value.trim())) {
+        status.textContent = '请填提示词和修改要求';
+        return;
+      }
+      busy = true;
+      draft = null;
+      syncForm();
+      results.replaceChildren();
+      status.textContent = '正在迭代';
+      try {
+        const result = await runStandalone(target.value, source.value, requirement.value, controller.signal);
+        if (standalone !== modal) return;
+        draft = result;
+        status.textContent = draft.groups.length ? '待确认' : '无变更';
+        renderReview();
+        (results.querySelector('button') || modal.close).focus({ preventScroll: true });
+      } catch (error) {
+        if (standalone === modal) status.textContent = error.message || '迭代失败';
+      } finally {
+        busy = false;
+        syncForm();
+      }
+    });
+    syncForm();
+    manager.card.inert = true;
+    toggleModal(modal, true);
+    target.focus();
   }
 
   function renderDrafts() {
@@ -889,8 +1095,9 @@
       if (!manager || manager.overlay.hidden || event.isComposing) return;
       const editing = promptModal && !promptModal.overlay.hidden;
       if (event.key === 'Tab') {
-        const card = (editing ? promptModal : manager).card;
-        const controls = [...card.querySelectorAll('button:not(:disabled), input:not(:disabled), select, textarea')];
+        const card = (standalone || (editing ? promptModal : manager)).card;
+        const controls = [...card.querySelectorAll('button, input, select, textarea')]
+          .filter(node => !node.disabled && !node.closest('[hidden]'));
         const edge = event.shiftKey ? controls.at(0) : controls.at(-1);
         if (!card.contains(document.activeElement) || document.activeElement === edge) {
           event.preventDefault();
@@ -899,7 +1106,8 @@
       } else if (event.key === 'Escape') {
         event.preventDefault();
         event.stopImmediatePropagation();
-        if (editing) closePrompt();
+        if (standalone) closeStandalone();
+        else if (editing) closePrompt();
         else closeManager();
       }
     }, true);
