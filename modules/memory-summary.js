@@ -4330,9 +4330,12 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
     }
     if (window.MyChatTavernMacros && window.MyChatTavernMacros.withPreview) window.MyChatTavernMacros.withPreview(collectCharacterTexts);
     else collectCharacterTexts();
+    var sent = preview.sentInjections;
     preview.apiMessages.forEach(function (msg, index) {
       var text = String(msg.content || ''), history = preview.history[historyIndex];
       var source = preview.previewSourceMap && preview.previewSourceMap[index];
+      // 以这轮已发送的协议替换预览尾注，不重复计入防截断等公共规则。
+      if (sent && source === 'transport_tail') return;
       var sourceLabel = Object.hasOwn(contextSourceLabels, source) ? contextSourceLabels[source] : null;
       // 已知注入不消费历史游标，也不按正文重新推断来源。
       var isHistory = !sourceLabel && history && msg.role === history.role && (msg.role !== 'system' || text === history.content);
@@ -4390,6 +4393,22 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
           history:isHistory ? history : null, key:index + ':0'});
       }
     });
+    var sentPieces = [];
+    function addSent(title, text, key, schema) {
+      if (!text) return;
+      var tokens = schema ? bridge.estimateTokens(text) : bridge.estimateMessageTokens(text);
+      counts[0] += tokens;
+      sentPieces.push({title:title, text:schema ? JSON.stringify(JSON.parse(text), null, 2) : text, key:key, tokens:tokens});
+    }
+    if (sent) {
+      addSent('Agent 指令 · 上轮', sent.agent, 'sent-agent');
+      sent.workflow.forEach(function (text, index) {
+        addSent('技能工作流 · 上轮', text, 'sent-workflow:' + index);
+      });
+      addSent('系统传输协议 · 上轮', sent.tail, 'sent-tail');
+      addSent('工具声明 · 上轮', sent.tools, 'sent-tools', true);
+      addSent('技能声明 · 上轮', sent.skills, 'sent-skills', true);
+    }
     var total = counts.reduce(function (sum, value) { return sum + value; }, 0);
     var bar = document.createElement('div');
     bar.className = 'token-flow-overview';
@@ -4503,6 +4522,7 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
       }
     });
     flushHistory();
+    sentPieces.forEach(function (piece) { card(piece.title, piece.text, piece.key, false, piece.tokens); });
     // 未来召回尚未确定，说明放在载荷列表之后，不虚构插入位置或切断真实历史段。
     const previewMeta = getMeta(session, memoryOwner(session));
     if (!isV5Mode(previewMeta.memoryMode) && previewMeta.recallBeforeSend === true) {

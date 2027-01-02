@@ -133,6 +133,8 @@
 
   // 主聊天任务仅驻留内存；准备、网络与收尾全程按会话 + 子对话独立占锁。
   var activeGenerationMap = new Map();
+  // 仅供 Token 详情补充实发注入；按子对话对象隔离，不落盘。
+  var sentContextInjections = new WeakMap();
   // 仅驻留内存，进入会话即清除，刷新不保留。
   var completedUnreadSessions = new Set();
 
@@ -1489,6 +1491,7 @@
           var source = sources.get(message);
           if (source) result.previewSourceMap[index] = source;
         });
+        result.sentInjections = formatSentContextInjections(sentContextInjections.get(sourceOwner));
         result.history = result.history.filter(function (msg) { return msg.floor <= sourceCount; });
         result.cursor = cursor;
         result.presetModules = prepared && prepared.modules ? prepared.modules.filter(function (mod) { return mod.enabled === true && mod.content.trim(); }).map(function (mod) {
@@ -11131,11 +11134,11 @@
     }
     if (modeSystemText) {
       if (v4MainIndex < 0) {
-        requestMessages.unshift({ role: 'system', content: modeSystemText });
+        requestMessages.unshift(markPreviewSource({ role: 'system', content: modeSystemText }, 'agent_system'));
         v4MainIndex = 0;
       } else {
         var primarySystem = requestMessages[v4MainIndex];
-        requestMessages[v4MainIndex] = Object.assign({}, primarySystem, { content: primarySystem.content + '\n\n' + modeSystemText });
+        requestMessages[v4MainIndex] = markPreviewSource(Object.assign({}, primarySystem, { content: primarySystem.content + '\n\n' + modeSystemText }), 'agent_system');
       }
     }
     // 仅 4.0 在全部位置型扩展完成后恢复精准位置，避免外部深度注入打散缓存前缀。
@@ -11172,6 +11175,31 @@
     var transportTail = buildTransportTail(autoTitleTarget, memoryOptions && memoryOptions.inlineTodo, params.antiTruncateEnabled === true);
     if (transportTail) requestMessages.push(markPreviewSource(transportTail, 'transport_tail'));
     return {apiMessages:requestMessages, history:includedHistory, appendSlots:slotBase ? appendSlots : null, todoIndex:todoIndex, hasTodoBlock:!!todoText, transportTail:transportTail, memoryV4:memoryV4Injection && memoryV4Injection.metadata, injectedMemoryDocs:injectedMemoryDocs, systemPromptChars:mergedSystemPrompt.length + (modeSystemText ? modeSystemText.length : 0), prefillPrefix:prefillPrefix, triggeredEntryNames:triggeredEntryNames, triggeredEntries:triggeredEntryDetails, injectedEntries:ctxResult && ctxResult.injectedEntries || []};
+  }
+
+  function collectSentContextInjections(snapshot, messages, sources, modeText, tools, workflowTurn) {
+    snapshot.workflow = [];
+    messages.forEach(function (msg, index) {
+      var source = sources[index], text = msg.content;
+      if (msg.role !== 'system' || typeof text !== 'string') return;
+      if (source === 'transport_tail' && !snapshot.tail) snapshot.tail = text;
+      if (source === 'agent_system' && modeText && text.endsWith(modeText)) snapshot.agent = modeText;
+      if (source === 'workflow') snapshot.workflow.push(text);
+    });
+    (tools || []).forEach(function (tool) {
+      var name = tool.function.name;
+      var group = workflowTurn?.tools?.has(name) ? snapshot.skills : snapshot.tools;
+      group.set(name, tool);
+    });
+  }
+
+  function formatSentContextInjections(snapshot) {
+    if (!snapshot) return null;
+    function schemaList(group) {
+      return group.size ? JSON.stringify(Array.from(group.values())) : '';
+    }
+    return { tail:snapshot.tail || '', agent:snapshot.agent || '', workflow:snapshot.workflow.slice(),
+      tools:schemaList(snapshot.tools), skills:schemaList(snapshot.skills) };
   }
 
   function isDefaultSubChatTitle(t) {
@@ -12210,7 +12238,9 @@
     var v4ExtraRecallIds = [];
     var workflowSlots = (opts.workflowContext || []).slice();
     if (opts.workflowInstruction) workflowSlots.push({position:'before_last_user', content:'【本轮技能指令】\n' + opts.workflowInstruction});
-    var assembled = assembleRequestContext(session, targetMessages, params, cutoffUserIndex, summarizedFloorCursor, preparedPreset, retrievalTriggers, retrievalBookId, targetSubChatId, autoTitleTarget, {workflowSlots:workflowSlots, extraRecallIds:opts.extraRecallIds, forbidFurtherRecall:opts.forbidFurtherRecall, modeSystemText:modeSystemText, inlineTodo:inlineTodo});
+    var sentSources = new WeakMap();
+    var sentSnapshot = {workflow:[], tools:new Map(), skills:new Map()};
+    var assembled = assembleRequestContext(session, targetMessages, params, cutoffUserIndex, summarizedFloorCursor, preparedPreset, retrievalTriggers, retrievalBookId, targetSubChatId, autoTitleTarget, {workflowSlots:workflowSlots, extraRecallIds:opts.extraRecallIds, forbidFurtherRecall:opts.forbidFurtherRecall, modeSystemText:modeSystemText, inlineTodo:inlineTodo}, sentSources);
     // 以冻结子对话实际注入结果为启用凭证，普通对话和旧模式绝不进入拦截器。
     var v4RecallEnabled = !!assembled.memoryV4 && !!window.MyChatMemorySummary &&
       window.MyChatMemorySummary.isV4Mode(assembled.memoryV4.memoryMode);
@@ -12431,8 +12461,11 @@
         if (assembled.transportTail) {
           var tailIndex = wireMessages.indexOf(assembled.transportTail);
           if (tailIndex >= 0) wireMessages.splice(tailIndex, 1);
-          wireMessages.push(retryCount > 0 ? buildTransportTail(false, inlineTodo, true) : assembled.transportTail);
+          var wireTail = retryCount > 0 ? buildTransportTail(false, inlineTodo, true) : assembled.transportTail;
+          sentSources.set(wireTail, 'transport_tail');
+          wireMessages.push(wireTail);
         }
+        var wireSources = wireMessages.map(function (msg) { return sentSources.get(msg); });
         if (window.MyChatAttachments) {
           // 协议消息是原样回传的数据，不允许附件占位符重写工具结果。
           var sourceMessages = wireMessages;
@@ -12472,7 +12505,12 @@
           body.stream_options = { include_usage: true };
         }
 
-        return JSON.stringify(body);
+        var serialized = JSON.stringify(body);
+        if (targetSubChat) {
+          collectSentContextInjections(sentSnapshot, body.messages, wireSources, modeSystemText, body.tools, opts.workflowTurn);
+          sentContextInjections.set(targetSubChat, sentSnapshot);
+        }
+        return serialized;
       };
 
       var sendChatRequest = function (withUsage) {
@@ -12970,7 +13008,7 @@
         // 排除本轮占位消息及后续楼层，绝不把哨兵回灌给主 AI。
         var v4History = targetMessages.slice(0, targetMessages.indexOf(assistantMsg));
         assembled = assembleRequestContext(session, v4History, params, cutoffUserIndex, summarizedFloorCursor, preparedPreset, retrievalTriggers, retrievalBookId, targetSubChatId, autoTitleTarget,
-          {workflowSlots:workflowSlots, extraRecallIds:v4ExtraRecallIds, forbidFurtherRecall:v4RecallDepth > 0, modeSystemText:modeSystemText, inlineTodo:inlineTodo});
+          {workflowSlots:workflowSlots, extraRecallIds:v4ExtraRecallIds, forbidFurtherRecall:v4RecallDepth > 0, modeSystemText:modeSystemText, inlineTodo:inlineTodo}, sentSources);
         requestMessages = assembled.apiMessages.concat(agentMessages);
         originalRequestMessages = requestMessages.slice();
         prefillPrefix = assembled.prefillPrefix;
