@@ -30,7 +30,8 @@
   var ACTIVE_TARGET_KEY = 'mychat_active_target'; // 当前选中的 { providerId, modelId }
   var SESSIONS_KEY = 'mychat_sessions';      // 全部会话（数组）
   var STATE_STORAGE = { conferences: 'mychat_conferences', globalNotes: 'mychat_global_notes', agentConfig: 'mychat_agent_config', pinnedMessageIds: 'mychat_pinned_message_ids',
-    workflows: 'mychat_workflows_v1', workflowGlobalMounts: 'mychat_workflows_global_mounts' }; // Agent 偏好与钉选仅本机
+    workflows: 'mychat_workflows_v1', workflowGlobalMounts: 'mychat_workflows_global_mounts',
+    promptSelfIter: { config: 'mychat_prompt_self_iter_config', logs: 'mychat_prompt_self_iter_logs' } }; // 迭代配置和日志仅本机
   var CURRENT_ID_KEY = 'mychat_current_id';  // 当前选中会话的 id
   var LAST_MODIFIED_KEY = 'mychat_last_modified'; // 全局最后修改时间戳（毫秒）
   var LAST_SYNCED_CLOUD_STAMP_KEY = 'mychat_last_synced_cloud_stamp'; // 本设备云端一致性基准，不云同步
@@ -1075,6 +1076,16 @@
 
     /* ---------- 预设库 / 会话操作（酒馆导入器等模块使用） ---------- */
 
+    readPromptSelfIterStorage: function (field) {
+      if (field !== 'config' && field !== 'logs') return null;
+      try { return JSON.parse(localStorage.getItem(STATE_STORAGE.promptSelfIter[field])); }
+      catch (_) { return null; }
+    },
+    writePromptSelfIterStorage: function (field, value) {
+      if (field !== 'config' && field !== 'logs') return false;
+      try { localStorage.setItem(STATE_STORAGE.promptSelfIter[field], JSON.stringify(value)); return true; }
+      catch (_) { return false; }
+    },
     getPromptPresets: function () {
       return safeClone(promptPresets);
     },
@@ -5338,23 +5349,40 @@
   /**
    * 轻量操作反馈提示（纯文字，不用彩色 Emoji）
    */
-  var toastTimer = null;
-  function showToast(text, container) {
-    var node = document.getElementById('mychat-toast');
+  function showToast(text, container, options) {
+    var dismissible = options?.dismissible === true;
+    var id = dismissible ? 'mychat-dismissible-toast' : 'mychat-toast';
+    var node = document.getElementById(id);
     if (!node) {
       node = document.createElement('div');
-      node.id = 'mychat-toast';
+      node.id = id;
       node.className = 'mychat-toast';
     }
     // 原生模态位于顶层，模态内的反馈复用同一个提示节点。
     var toastParent = container && container.open ? container : document.body;
     if (node.parentNode !== toastParent) toastParent.appendChild(node);
     node.textContent = text;
-    node.classList.add('show');
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () {
+    clearTimeout(node._dismissTimer);
+    function dismiss() {
+      clearTimeout(node._dismissTimer);
       node.classList.remove('show');
-    }, 2000);
+      if (dismissible) node.remove();
+    }
+    if (dismissible) {
+      node.style.bottom = '132px';
+      var close = document.createElement('button');
+      close.type = 'button';
+      close.title = '关闭';
+      close.setAttribute('aria-label', '关闭提示');
+      close.style.cssText = 'pointer-events:auto;display:inline-flex;vertical-align:middle;margin-left:8px;padding:2px;border:0;background:none;color:inherit;cursor:pointer';
+      close.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8m0-8l-8 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
+      close.addEventListener('click', dismiss);
+      node.appendChild(close);
+    }
+    node.classList.add('show');
+    if (!dismissible || options.durationMs !== null) {
+      node._dismissTimer = setTimeout(dismiss, dismissible ? options.durationMs ?? 2000 : 2000);
+    }
   }
 
   /**
@@ -11172,9 +11200,10 @@
     }
     var baseLength = requestMessages.length;
     if (slots.length || pinned.text || memoryV4Injection || modeSystemText) requestMessages.forEach(function (msg) { delete msg._v4MainSystem; });
-    var transportTail = buildTransportTail(autoTitleTarget, memoryOptions && memoryOptions.inlineTodo, params.antiTruncateEnabled === true);
+    var promptIterPresetId = window.MyChatPromptSelfIter?.isEnabled?.() ? getSubChatPreset(session, todoOwner)?.id : '';
+    var transportTail = buildTransportTail(autoTitleTarget, memoryOptions && memoryOptions.inlineTodo, params.antiTruncateEnabled === true, promptIterPresetId);
     if (transportTail) requestMessages.push(markPreviewSource(transportTail, 'transport_tail'));
-    return {apiMessages:requestMessages, history:includedHistory, appendSlots:slotBase ? appendSlots : null, todoIndex:todoIndex, hasTodoBlock:!!todoText, transportTail:transportTail, memoryV4:memoryV4Injection && memoryV4Injection.metadata, injectedMemoryDocs:injectedMemoryDocs, systemPromptChars:mergedSystemPrompt.length + (modeSystemText ? modeSystemText.length : 0), prefillPrefix:prefillPrefix, triggeredEntryNames:triggeredEntryNames, triggeredEntries:triggeredEntryDetails, injectedEntries:ctxResult && ctxResult.injectedEntries || []};
+    return {apiMessages:requestMessages, history:includedHistory, appendSlots:slotBase ? appendSlots : null, todoIndex:todoIndex, hasTodoBlock:!!todoText, transportTail:transportTail, promptIterPresetId:promptIterPresetId, memoryV4:memoryV4Injection && memoryV4Injection.metadata, injectedMemoryDocs:injectedMemoryDocs, systemPromptChars:mergedSystemPrompt.length + (modeSystemText ? modeSystemText.length : 0), prefillPrefix:prefillPrefix, triggeredEntryNames:triggeredEntryNames, triggeredEntries:triggeredEntryDetails, injectedEntries:ctxResult && ctxResult.injectedEntries || []};
   }
 
   function collectSentContextInjections(snapshot, messages, sources, modeText, tools, workflowTurn) {
@@ -11471,16 +11500,17 @@
   var pendingReplyPolicies = new Set();
   var pendingReplyRuns = new Map();
 
-  function buildTransportTail(needTitle, inlineTodo, antiTruncate) {
-    if (!needTitle && !inlineTodo && !antiTruncate) return null;
+  function buildTransportTail(needTitle, inlineTodo, antiTruncate, promptIter) {
+    if (!needTitle && !inlineTodo && !antiTruncate && !promptIter) return null;
     var lines = [
       '【系统传输协议尾注】',
       '1. 必须先完整遵守前文用户预设的正文和结尾格式，不能省略或改变任何预设要求的内容。',
-      '2. 全部预设内容写完后，仅为下列尾注豁免预设中“之后停止输出”的限制。按所列顺位另起行追加已激活的标签，不要输出解释或代码围栏：'
+      '2. 全部预设内容写完后，仅为下列尾注豁免预设中“之后停止输出”的限制。按所列顺位另起行追加当前已激活且符合各自输出条件的标签，不要输出解释或代码围栏：'
     ];
     if (needTitle) lines.push('顺位 1：<chat_title>简短标题</chat_title>（不超过12个字，不带书名号或标点）。');
     if (inlineTodo) lines.push('顺位 2：新建或推进多步骤待办时，用 <todo_update>{"action":"replace","items":[{"text":"步骤内容","status":"pending"}]}</todo_update> 提交完整清单。严禁在正文回复中以 Markdown 复选框或其他任何文本形式手写待办清单，所有待办必须仅通过上述标签提交。任务全部完成或切换新话题时，用 <todo_update>{"action":"clear","items":[]}</todo_update> 清空。');
-    if (antiTruncate) lines.push('顺位 3：<mychat_end/> 必须位于整条回复的绝对末尾，之后立即停止输出。');
+    if (promptIter) lines.push('顺位 3：仅当用户明确提出长期要求，或明确给出了值得写入当前预设的可复用规则时，用 <prompt_iter>具体修改意图与要点</prompt_iter> 附上一条纯文本改稿指令。正文全部写完再输出；不要沉淀临时任务、敏感信息或助手自己的推断。无需修改时不输出该标签。');
+    if (antiTruncate) lines.push('顺位 ' + (promptIter ? 4 : 3) + '：<mychat_end/> 必须位于整条回复的绝对末尾，之后立即停止输出。');
     return { role: 'system', content: lines.join('\n') };
   }
 
@@ -11573,9 +11603,37 @@
     return null;
   }
 
+  // 只有原始回复末端的单个闭合标签可提交。正文清理与是否提交分开。
+  function readPromptIterTail(text) {
+    var body = splitLeadingThink(text);
+    if (body.inThink) return '';
+    var tags = [...body.answer.matchAll(/<prompt_iter\s*>([\s\S]*?)<\/prompt_iter\s*>/gi)];
+    if (tags.length !== 1) return '';
+    var tag = tags[0];
+    if (/<\/?prompt_iter\b/i.test(tag[1])) return '';
+    var suffix = body.answer.slice(tag.index + tag[0].length);
+    var todo = findTodoTransportTail(suffix, false);
+    if (todo) suffix = suffix.slice(0, todo.start) + suffix.slice(todo.end);
+    // 与既有标题、待办、结束标记的顺序兼容，但不允许夹入正文。
+    if (suffix.replace(/<chat_title\s*>[^<]*<\/chat_title\s*>|<mychat_end\s*\/?\s*>/gi, '').trim()) return '';
+    return tag[1].trim();
+  }
+
+  function stripPromptIterTransport(text, streaming) {
+    text = text.replace(/<prompt_iter\s*>[\s\S]*?<\/prompt_iter\s*>/gi, '')
+      .replace(/<prompt_iter\s*>[\s\S]*$/i, '').replace(/<\/prompt_iter\s*>/gi, '');
+    text = text.replace(/<\/?([a-z_]+)\s*$/i, function (fragment, prefix) {
+      prefix = prefix.toLowerCase();
+      return (streaming || prefix.startsWith('prompt_')) && 'prompt_iter'.startsWith(prefix) ? '' : fragment;
+    });
+    return text;
+  }
+
   function parseTransportTail(rawText, streaming, skipTodo) {
     var text = String(rawText || '');
     var title = '';
+    var promptIter = readPromptIterTail(text);
+    text = stripPromptIterTransport(text, streaming);
     var todo = skipTodo ? null : findTodoTransportTail(text, streaming);
     var hasEndTag = false;
     var hasTitle = false;
@@ -11595,7 +11653,7 @@
           return tag.startsWith(prefix.toLowerCase());
         }) ? '' : fragment;
       });
-    return { text: text, title: title, todoUpdate: todo && todo.update, hasEndTag: hasEndTag };
+    return { text: text, title: title, todoUpdate: todo && todo.update, hasEndTag: hasEndTag, promptIter: promptIter };
   }
 
   function stripContinuationLeadingThinking(chunkText) {
@@ -12461,7 +12519,7 @@
         if (assembled.transportTail) {
           var tailIndex = wireMessages.indexOf(assembled.transportTail);
           if (tailIndex >= 0) wireMessages.splice(tailIndex, 1);
-          var wireTail = retryCount > 0 ? buildTransportTail(false, inlineTodo, true) : assembled.transportTail;
+          var wireTail = retryCount > 0 ? buildTransportTail(false, inlineTodo, true, assembled.promptIterPresetId) : assembled.transportTail;
           sentSources.set(wireTail, 'transport_tail');
           wireMessages.push(wireTail);
         }
@@ -13121,7 +13179,7 @@
         nonStreamTimer = null;
       }
 
-      // 失败或中止只清理正文，不提交起名或待办。
+      // 失败或中止只清理正文，不提交起名、待办或提示词迭代。
       var finalTransport = parseTransportTail(answer);
       var generatedTitle = (continuedTitle || finalTransport.title).trim().replace(/[\r\n]+/g, '');
       var inlineTodoUpdate = finalTransport.todoUpdate;
@@ -13259,6 +13317,14 @@
       }
       flushSave();
       touchLastModified(); // AI 回复完成属于全局修改，刷新同步时间戳
+      var iterPresetId = assembled.promptIterPresetId;
+      if (finalTransport.promptIter && iterPresetId && !task.error && !task.controller.signal.aborted &&
+          getSession(session.id) === targetSession && targetSub === targetSubChat && String(responseMsg.content || '').trim() &&
+          getSubChatMessages(session, targetSubChatId) === targetMessages && getSubChatPreset(session, targetSub)?.id === iterPresetId) {
+        Promise.resolve().then(function () {
+          return window.MyChatPromptSelfIter?.enqueue({ presetId: iterPresetId, sessionId: session.id, instruction: finalTransport.promptIter });
+        }).catch(function () { console.warn('提示词迭代未能执行'); });
+      }
 
       // 最外层 finally 统一释放本通道。
 

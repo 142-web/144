@@ -455,8 +455,9 @@
     if (action === 'save') {
       var modules = clone(p.modules);
       modules.forEach(function (m) { delete m.snapshots; });
-      snapshots = snapshots.concat({ id: 'snap_' + Date.now() + '_' + Math.random().toString(36).slice(2, 10),
-        name: panels[side].snapshotName.value.trim() || snapshotName(), createdAt: Date.now(), modules: modules }).slice(-10);
+      snapshots = [{ id: 'snap_' + Date.now() + '_' + Math.random().toString(36).slice(2, 10),
+        name: panels[side].snapshotName.value.trim() || snapshotName(), createdAt: Date.now(), modules: modules }]
+        .concat(snapshots.slice().sort(function (a, b) { return (b.createdAt || 0) - (a.createdAt || 0); })).slice(0, 10);
       p.snapshots = snapshots;
     } else {
       var at = snapshots.findIndex(function (s) { return s.id === id; });
@@ -483,7 +484,7 @@
     panel.snapshotButton.disabled = !p;
     panel.badge.textContent = entries.length;
     panel.snapshotList.replaceChildren();
-    entries.slice().reverse().forEach(function (s) {
+    entries.slice().sort(function (a, b) { return (b.createdAt || 0) - (a.createdAt || 0); }).forEach(function (s) {
       var row = el('div', 'pw-snapshot-row'), label = el('div', 'pw-snapshot-label');
       label.append(el('strong', '', s.name || '未命名快照'), el('time', '', s.createdAt ? new Date(s.createdAt).toLocaleString('zh-CN', { hour12: false }) : '未知时间'));
       row.append(label, iconButton('undo', '回滚到此版本', function () { snapshotAction(side, 'restore', s.id); }),
