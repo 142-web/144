@@ -4283,6 +4283,26 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
   }
 
   var tokenModal = null;
+  var contextSourceLabels = {
+    memory5_constant: {title:'记忆库工程焦点', category:2},
+    memory5_doc: {title:'记忆库召回文档', category:2},
+    memory4_constant: {title:'记忆库常驻前缀', category:2},
+    memory4_doc: {title:'记忆库召回详情', category:2},
+    todo: {title:'对话待办任务', category:0},
+    pinned: {title:'钉选消息', category:0},
+    workflow: {title:'技能工作流', category:0},
+    note: {title:'常驻文档', category:0},
+    post_history: {title:'后置强指令', category:0},
+    image_director: {title:'图片生成指令', category:0},
+    prefill: {title:'AI 预输入', category:4},
+    transport_tail: {title:'系统传输协议', category:0}
+  };
+  var legacyContextSources = {
+    long_term_memory_context: 'memory5_constant',
+    recalled_topic_documents: 'memory5_doc',
+    active_todo_list: 'todo',
+    pinned_references: 'pinned'
+  };
 
   function updateTokenDetails(session) {
     renderContextPreview(session);
@@ -4312,13 +4332,15 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
     else collectCharacterTexts();
     preview.apiMessages.forEach(function (msg, index) {
       var text = String(msg.content || ''), history = preview.history[historyIndex];
-      // 注入项均为 system，不能仅凭 role 把它误认成历史楼层。
-      var isHistory = history && msg.role === history.role && (msg.role !== 'system' || text === history.content);
+      var source = preview.previewSourceMap && preview.previewSourceMap[index];
+      var sourceLabel = Object.hasOwn(contextSourceLabels, source) ? contextSourceLabels[source] : null;
+      // 已知注入不消费历史游标，也不按正文重新推断来源。
+      var isHistory = !sourceLabel && history && msg.role === history.role && (msg.role !== 'system' || text === history.content);
       if (isHistory) historyIndex++;
       var category = isHistory ? 3 : msg.role === 'system' ? 0 : 4;
       var baseTitle = category === 0 ? '系统提示词 / 预设' : category === 3 ? '历史对话' : msg.role === 'assistant' ? 'AI 预输入' : '当前草稿';
       var ranges = [];
-      if (!isHistory && msg.role === 'system') {
+      if (!sourceLabel && !isHistory && msg.role === 'system') {
         (preview.injectedEntries || []).forEach(function (entry, entryIndex) {
           if (!entry.content || usedEntries.has(entryIndex)) return;
           var start = text.indexOf(entry.content);
@@ -4332,6 +4354,15 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
           var start = value ? text.indexOf(value) : -1;
           if (start >= 0) ranges.push({start:start, end:start + value.length, title:'角色设定 / 人设', category:1});
         });
+        // 老预览或未标记消息：先保留世界书与角色拆片，再识别完整旧包装。
+        if (!ranges.length) {
+          var legacy = /^\s*<(long_term_memory_context|recalled_topic_documents|active_todo_list|pinned_references)>[\s\S]*<\/\1>\s*$/.exec(text);
+          if (legacy) sourceLabel = contextSourceLabels[legacyContextSources[legacy[1]]];
+        }
+      }
+      if (sourceLabel) {
+        category = sourceLabel.category;
+        baseTitle = sourceLabel.title;
       }
       ranges.sort(function (a, b) { return a.start - b.start || b.end - a.end; });
       var cursor = 0, part = 0;
@@ -4363,7 +4394,7 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
     var bar = document.createElement('div');
     bar.className = 'token-flow-overview';
     var label = document.createElement('span');
-    label.textContent = '预计 ' + formatTokenCount(total) + ' Token · 历史 ' + preview.history.length + ' 条';
+    label.textContent = '预计 ' + formatTokenCount(total) + ' · 历史 ' + preview.history.length + ' 条';
     bar.appendChild(label);
     body.appendChild(bar);
     var chart = document.createElement('div');
@@ -4375,7 +4406,7 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
     legend.className = 'ms-dash-legend';
     categories.forEach(function (name, index) {
       var percent = total ? counts[index] / total * 100 : 0;
-      var description = name + ' ' + counts[index].toLocaleString() + ' Token · ' + percent.toFixed(1) + '%';
+      var description = name + ' ' + formatTokenCount(counts[index]) + ' · ' + percent.toFixed(1) + '%';
       if (counts[index]) {
         var segment = document.createElement('span');
         segment.className = 'ms-dash-seg ms-seg-' + index;
@@ -4409,7 +4440,7 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
       var name = document.createElement('span');
       name.textContent = (++sequence) + '. ' + title;
       var tokens = document.createElement('small');
-      tokens.textContent = note ? '说明 · 不发送' : '≈ ' + formatTokenCount(tokenCount) + ' Token';
+      tokens.textContent = note ? '说明 · 不发送' : '≈ ' + formatTokenCount(tokenCount);
       section.dataset.tokens = String(note ? 0 : tokenCount);
       section.dataset.kind = messages ? 'history' : note ? 'note' : 'injection';
       summary.appendChild(name);

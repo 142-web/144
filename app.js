@@ -1455,7 +1455,7 @@
     // 完整预览使用副本，不运行总结或检索，不修改持久化数据。
     buildRequestPreview: function (session, draft) {
       var original = session || getCurrentSession();
-      if (!original) return {apiMessages:[], history:[], injectedEntries:[], presetModules:[]};
+      if (!original) return {apiMessages:[], history:[], injectedEntries:[], presetModules:[], previewSourceMap:{}};
       var snapshot = Object.assign({}, original);
       var subId = snapshot.activeSubChatId || '';
       var sourceOwner = original.subChats && original.subChats.find(function (sub) { return sub.id === subId; });
@@ -1481,7 +1481,14 @@
         var preset = getSubChatPreset(snapshot, owner);
         var prepared = macros ? macros.preparePreset(preset, snapshot) : preset;
         var triggerIndex = snapshot.messages.length > sourceCount ? sourceCount : null;
-        var result = assembleRequestContext(snapshot, snapshot.messages, snapshot.params, triggerIndex, cursor, prepared, [], '', subId);
+        // 仅预览创建旁路标记；完成所有插入后再按最终数组下标导出。
+        var sources = new WeakMap();
+        var result = assembleRequestContext(snapshot, snapshot.messages, snapshot.params, triggerIndex, cursor, prepared, [], '', subId, undefined, undefined, sources);
+        result.previewSourceMap = {};
+        result.apiMessages.forEach(function (message, index) {
+          var source = sources.get(message);
+          if (source) result.previewSourceMap[index] = source;
+        });
         result.history = result.history.filter(function (msg) { return msg.floor <= sourceCount; });
         result.cursor = cursor;
         result.presetModules = prepared && prepared.modules ? prepared.modules.filter(function (mod) { return mod.enabled === true && mod.content.trim(); }).map(function (mod) {
@@ -10909,12 +10916,12 @@
   }
 
   // 在同一份快照上定位，再倒序插入；系统资料、白板与预输入不占对话深度。
-  function routeContextSlots(messages, slots, front) {
+  function routeContextSlots(messages, slots, front, previewSources, workflowStart) {
     var last = findRequestDepth1Index(messages), floors = [], buckets = new Map();
     for (var i = Math.min(last, messages.length - 1); i >= front; i--) {
       if (messages[i].role === 'user' || messages[i].role === 'assistant') floors.push(i);
     }
-    slots.forEach(function (slot) {
+    slots.forEach(function (slot, slotIndex) {
       if (!slot || typeof slot.content !== 'string' || !slot.content.trim()) return;
       var index = last;
       if (slot.position === 'after_system') index = front;
@@ -10924,7 +10931,9 @@
         index = floors[Math.min(depth, floors.length) - 1] ?? last;
       }
       if (!buckets.has(index)) buckets.set(index, []);
-      buckets.get(index).push({role:'system', content:slot.content});
+      var message = {role:'system', content:slot.content};
+      if (previewSources) previewSources.set(message, slotIndex < workflowStart ? 'note' : 'workflow');
+      buckets.get(index).push(message);
     });
     Array.from(buckets.keys()).sort(function (a,b) { return b-a; }).forEach(function (index) {
       messages.splice(index, 0, ...buckets.get(index));
@@ -10932,7 +10941,11 @@
   }
 
   // 正文与只读预览共用同一套组装顺序；调用者负责发送前总结 / 检索。
-  function assembleRequestContext(session, targetMessages, params, cutoffUserIndex, summarizedFloorCursor, preparedPreset, retrievalTriggers, retrievalBookId, targetSubChatId, autoTitleTarget, memoryOptions) {
+  function assembleRequestContext(session, targetMessages, params, cutoffUserIndex, summarizedFloorCursor, preparedPreset, retrievalTriggers, retrievalBookId, targetSubChatId, autoTitleTarget, memoryOptions, previewSources) {
+    function markPreviewSource(message, source) {
+      if (previewSources) previewSources.set(message, source);
+      return message;
+    }
     // 上下文快照：剥离历史思维链，绝不外发 reasoning 字段；按楼层 + 上下文上限双重截断
     // 传入 session 使 {{char}} / {{user}} 宏变量在发往 API 前落地为真实名称
     // 先按原模块顺序赋值，再展开预设和历史读取，禁止按角色分组后重复执行赋值。
@@ -10944,6 +10957,7 @@
       var legacy = store.getAlwaysInjectBlock(todoOwner);
       if (legacy) slots.push({position:'after_system', content:legacy});
     }
+    var workflowStart = slots.length;
     slots = slots.concat(memoryOptions?.workflowSlots || []);
     var todoAgent = window.MyChatAgent;
     var todoText = todoAgent && todoAgent.getTodoSystemBlock ? todoAgent.getTodoSystemBlock(todoOwner) : '';
@@ -11091,7 +11105,7 @@
           break;
         }
       }
-      var postMsg = { role: 'system', content: postHistoryText };
+      var postMsg = markPreviewSource({ role: 'system', content: postHistoryText }, 'post_history');
       if (lastUserIdx >= 0) {
         requestMessages.splice(lastUserIdx, 0, postMsg);
       } else {
@@ -11100,11 +11114,11 @@
     }
 
     if (window.MyChatImageGenerator && window.MyChatImageGenerator.isCompanionMode()) {
-      requestMessages.push({role:'system', content:window.MyChatImageGenerator.getDirectorPrompt()});
+      requestMessages.push(markPreviewSource({role:'system', content:window.MyChatImageGenerator.getDirectorPrompt()}, 'image_director'));
     }
     // ===== Assistant 预输入：作为最后一条 assistant 消息（世界书注入之后追加） =====
     if (prefillText) {
-      requestMessages.push({ role: 'assistant', content: prefillText });
+      requestMessages.push(markPreviewSource({ role: 'assistant', content: prefillText }, 'prefill'));
     }
 
     var modeSystemText = memoryOptions && memoryOptions.modeSystemText;
@@ -11127,25 +11141,28 @@
     // 仅 4.0 在全部位置型扩展完成后恢复精准位置，避免外部深度注入打散缓存前缀。
     if (memoryV4Injection) {
       // 独立记忆块不进入旧宏 / 正则 / 世界书管道，只在此处注入一次。
-      requestMessages.splice(v4MainIndex < 0 ? 0 : v4MainIndex + 1, 0, {role:'system', content:memoryV4Injection.frontSystemText});
+      var isMemoryV5 = Array.isArray(memoryV4Injection.recalledDocs);
+      requestMessages.splice(v4MainIndex < 0 ? 0 : v4MainIndex + 1, 0,
+        markPreviewSource({role:'system', content:memoryV4Injection.frontSystemText}, isMemoryV5 ? 'memory5_constant' : 'memory4_constant'));
       if (memoryV4Injection.depth1Text) {
-        requestMessages.splice(findRequestDepth1Index(requestMessages), 0, {role:'system', content:memoryV4Injection.depth1Text});
+        requestMessages.splice(findRequestDepth1Index(requestMessages), 0,
+          markPreviewSource({role:'system', content:memoryV4Injection.depth1Text}, isMemoryV5 ? 'memory5_doc' : 'memory4_doc'));
       }
     }
-    if (pinned.text) requestMessages.splice(v4MainIndex + 1, 0, {role:'system', content:pinned.text});
+    if (pinned.text) requestMessages.splice(v4MainIndex + 1, 0, markPreviewSource({role:'system', content:pinned.text}, 'pinned'));
     // 保留 Pin 与记忆库前缀，白板更新时仍放在本轮动态资料之前。
     var todoMessage = {role:'system', content:todoText};
-    if (todoText) requestMessages.splice(findRequestDepth1Index(requestMessages), 0, todoMessage);
+    if (todoText) requestMessages.splice(findRequestDepth1Index(requestMessages), 0, markPreviewSource(todoMessage, 'todo'));
     var slotFront = v4MainIndex + 1 + Number(!!pinned.text) + Number(!!memoryV4Injection);
     // 保留未插入资料的底稿。主模型中途选调技能时只重排资料，不再执行预设与记忆管道。
     var slotBase = memoryOptions?.workflowSlots ? requestMessages.slice() : null;
-    if (slots.length) routeContextSlots(requestMessages, slots, slotFront);
+    if (slots.length) routeContextSlots(requestMessages, slots, slotFront, previewSources, workflowStart);
     var todoIndex = todoText ? requestMessages.indexOf(todoMessage) : -1;
     function appendSlots(messages, extra) {
       const oldLength = baseLength;
       slots.push(...extra);
       const updated = slotBase.slice();
-      routeContextSlots(updated, slots, slotFront);
+      routeContextSlots(updated, slots, slotFront, previewSources, workflowStart);
       messages.splice(0, oldLength, ...updated);
       baseLength = updated.length;
       return todoText ? updated.indexOf(todoMessage) : -1;
@@ -11153,7 +11170,7 @@
     var baseLength = requestMessages.length;
     if (slots.length || pinned.text || memoryV4Injection || modeSystemText) requestMessages.forEach(function (msg) { delete msg._v4MainSystem; });
     var transportTail = buildTransportTail(autoTitleTarget, memoryOptions && memoryOptions.inlineTodo, params.antiTruncateEnabled === true);
-    if (transportTail) requestMessages.push(transportTail);
+    if (transportTail) requestMessages.push(markPreviewSource(transportTail, 'transport_tail'));
     return {apiMessages:requestMessages, history:includedHistory, appendSlots:slotBase ? appendSlots : null, todoIndex:todoIndex, hasTodoBlock:!!todoText, transportTail:transportTail, memoryV4:memoryV4Injection && memoryV4Injection.metadata, injectedMemoryDocs:injectedMemoryDocs, systemPromptChars:mergedSystemPrompt.length + (modeSystemText ? modeSystemText.length : 0), prefillPrefix:prefillPrefix, triggeredEntryNames:triggeredEntryNames, triggeredEntries:triggeredEntryDetails, injectedEntries:ctxResult && ctxResult.injectedEntries || []};
   }
 
