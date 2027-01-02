@@ -46,6 +46,8 @@
     summaryRetryCount: 2,      // 首次请求之外的总结重试次数
     recallRetryCount: 2,       // 首次请求之外的检索重试次数
     maxRecallCount: 3,         // 最多召回的事件索引数
+    v5RetrieveWindow: 7,      // 仅 5.0 智能检索的有效消息条数
+    v5RetrieveModel: '',      // 空值跟随归档模型，否则为渠道 ID||模型 ID
     v5ScoutMaxCount: 6,        // 仅供 5.0 归档侦察参考
     recentEventsDetailCount: 3, // 总结时回显的近期事件原文数
     targetMode: 'current',     // current = 跟随当前对话模型；custom = 指定模型
@@ -207,6 +209,8 @@
     m.summaryRetryCount = clampInt(m.summaryRetryCount, 0, 10, 2);
     m.recallRetryCount = clampInt(m.recallRetryCount, 0, 10, 2);
     m.maxRecallCount = clampInt(m.maxRecallCount, 1, 100, 3);
+    m.v5RetrieveWindow = clampInt(m.v5RetrieveWindow, 1, 20, DEFAULT_META.v5RetrieveWindow);
+    if (typeof m.v5RetrieveModel !== 'string') m.v5RetrieveModel = DEFAULT_META.v5RetrieveModel;
     m.v5ScoutMaxCount = clampInt(m.v5ScoutMaxCount, 1, 30, 6);
     m.recentEventsDetailCount = clampInt(m.recentEventsDetailCount, 0, 20, 3);
     // 旧开关不自动迁移为开启，避免历史默认 true 绕过主动授权。
@@ -2924,13 +2928,26 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
     }
   }
 
+  function resolveV5RetrieveTarget(ctx) {
+    const [providerId, modelId] = ctx.meta.v5RetrieveModel.split('||');
+    if (providerId && modelId && typeof bridge.resolveTarget === 'function') {
+      const custom = bridge.resolveTarget(providerId, modelId);
+      if (custom) return custom;
+    }
+    return resolveMemoryTarget(ctx.session, ctx.owner);
+  }
+
   /** 串行准备只返回本轮激活编号，不把检索状态写入持久化配置。 */
   function v5Dialogue(messages, count) {
     const lines = [];
     for (let i = messages.length - 1; i >= 0 && lines.length < count; i--) {
       const msg = messages[i];
       if (!msg || msg.isError || !['user','assistant'].includes(msg.role)) continue;
-      const text = stripThinkingBlocks(msg.content);
+      let text = stripThinkingBlocks(msg.content);
+      if (text.length > 2000) {
+        const omittedCount = text.length - 1960;
+        text = `${text.slice(0,980)}\n...[已省略中间 ${omittedCount} 字]...\n${text.slice(-980)}`;
+      }
       if (text) lines.unshift({role:msg.role,content:text});
     }
     return lines;
@@ -2938,20 +2955,22 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
   function buildV5RecallPayload(state, meta, dialogue) {
     const prompt = meta.recallPrompt.replace(/\{\{MAX_RECALL_COUNT\}\}/g,String(meta.maxRecallCount));
     const payload = `<entity_index>\n${v5Index(state)}\n</entity_index>\n最近对话（末条为最新提问）：\n${JSON.stringify(dialogue)}\n最多召回 ${meta.maxRecallCount} 篇`;
-    return {messages:[{role:'system',content:prompt},{role:'user',content:payload}],maxTokens:Math.max(512,meta.maxRecallCount*32),
+    return {messages:[{role:'system',content:prompt},{role:'user',content:payload}],maxTokens:Math.max(2048,meta.maxRecallCount*32),
       meta:{kind:'memory_recall',memoryMode:meta.memoryMode,maxRecallCount:meta.maxRecallCount}};
   }
   async function runMemoryV5Retrieve(ctx, cutoff, draft, testOnly) {
     while (recallJobs.has(ctx.key)) await recallJobs.get(ctx.key).promise;
     assertTarget(ctx);
-    const {owner,meta,target} = ctx, data = owner.memoryData, state = data.v5State;
+    const {owner,meta} = ctx, data = owner.memoryData, state = data.v5State;
     if (!isV5Mode(memoryV4ModeOf(owner)) || !state) throw new Error('记忆模式已变更');
     const job = createSummaryJob(ctx);
     recallJobs.set(ctx.key,job);
     try {
-      const dialogue = () => v5Dialogue(ctx.messages.slice(0,cutoff+1).concat(draft ? [{role:'user',content:draft}] : []),meta.recallBeforeSend ? 7 : 3);
+      const dialogue = () => v5Dialogue(ctx.messages.slice(0,cutoff+1).concat(draft ? [{role:'user',content:draft}] : []),meta.recallBeforeSend ? meta.v5RetrieveWindow : 3);
       const recent = dialogue(), limit = meta.maxRecallCount;
-      const key = JSON.stringify([cutoff,recent,meta.recallBeforeSend,limit,meta.recallPrompt,state.updatedAt,data.summarizedFloorCursor]);
+      const target = meta.recallBeforeSend ? resolveV5RetrieveTarget(ctx) : null;
+      const key = JSON.stringify([cutoff,recent,meta.recallBeforeSend,limit,meta.recallPrompt,state.updatedAt,data.summarizedFloorCursor,
+        target?.provider.id || '',target?.model.id || '',meta.v5RetrieveWindow]);
       if (!testOnly && v5Fingerprints.get(state) === key) return {ids:state.lastRetrievedIds,reason:state.lastRetrievalReason};
       let ids = [], reason = '暂无主题文档';
       if (Object.keys(state.entities).length && meta.recallBeforeSend) {
@@ -3323,6 +3342,7 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
       '        <input id="ms-interval" type="number" min="2" max="200" step="1" />',
       '      </div>',
       '      <div class="ms-inline"><label for="ms-max-recall">最多召回事件索引数</label><input id="ms-max-recall" type="number" min="1" max="100" step="1" value="3" /></div>',
+      '      <div class="ms-inline" hidden><label for="ms-v5-retrieve-window">检索参考消息数</label><input id="ms-v5-retrieve-window" type="number" min="1" max="20" step="1" value="7" /></div>',
       '      <div class="ms-inline" hidden><label for="ms-v5-scout-max">归档侦察建议上限</label><input id="ms-v5-scout-max" type="number" min="1" max="30" step="1" value="6" aria-describedby="ms-v5-scout-hint" /></div>',
       '      <p class="ms-hint" id="ms-v5-scout-hint" hidden>尽量不超过该数量，必要时允许超出</p>',
       '      <div class="ms-inline"><label for="ms-recent-events">总结时附带近期事件原文数</label><input id="ms-recent-events" type="number" min="0" max="20" step="1" value="3" aria-describedby="ms-recent-events-hint" /></div>',
@@ -3338,6 +3358,10 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
       '      <div class="ms-inline ms-inline-col">',
       '        <label for="ms-target">总结 / 检索使用的模型</label>',
       '        <select id="ms-target"></select>',
+      '      </div>',
+      '      <div class="ms-inline ms-inline-col" hidden>',
+      '        <label for="ms-v5-retrieve-model">检索使用模型</label>',
+      '        <select id="ms-v5-retrieve-model"></select>',
       '      </div>',
       '      <p class="ms-hint" id="ms-status"></p>',
       '    </div>',
@@ -3382,6 +3406,8 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
     consoleEls.recallRetry = modal.querySelector('#ms-recall-retry');
     consoleEls.recall = modal.querySelector('#ms-recall');
     consoleEls.maxRecall = modal.querySelector('#ms-max-recall');
+    consoleEls.v5RetrieveWindow = modal.querySelector('#ms-v5-retrieve-window');
+    consoleEls.v5RetrieveModel = modal.querySelector('#ms-v5-retrieve-model');
     consoleEls.scoutMax = modal.querySelector('#ms-v5-scout-max');
     consoleEls.recentEvents = modal.querySelector('#ms-recent-events');
     consoleEls.target = modal.querySelector('#ms-target');
@@ -3485,6 +3511,8 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
       saveSession(session);
     });
     consoleEls.maxRecall.addEventListener('change', applyConsoleSettings);
+    consoleEls.v5RetrieveWindow.addEventListener('change', applyConsoleSettings);
+    consoleEls.v5RetrieveModel.addEventListener('change', applyConsoleSettings);
     consoleEls.scoutMax.addEventListener('input', function () {
       const session = bridge.getCurrentSession();
       if (!session || !consoleEls.scoutMax.value) return;
@@ -3532,6 +3560,8 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
     meta.maxRecallCount = clampInt(consoleEls.maxRecall.value, 1, 100, 3);
     consoleEls.maxRecall.value = String(meta.maxRecallCount);
     if (isV5Mode(meta.memoryMode)) {
+      meta.v5RetrieveWindow = clampInt(consoleEls.v5RetrieveWindow.value, 1, 20, DEFAULT_META.v5RetrieveWindow);
+      meta.v5RetrieveModel = consoleEls.v5RetrieveModel.value;
       meta.v5ScoutMaxCount = clampInt(consoleEls.scoutMax.value, 1, 30, 6);
       consoleEls.scoutMax.value = String(meta.v5ScoutMaxCount);
     }
@@ -3570,7 +3600,7 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
   function fillTargetSelect(meta) {
     if (!consoleEls.target) return;
     var providers = typeof bridge.getProviders === 'function' ? bridge.getProviders() : [];
-    var html = ['<option value="current">跟随当前对话模型</option>'];
+    var html = [];
     providers.forEach(function (p) {
       if (!p || !Array.isArray(p.models)) return;
       p.models.forEach(function (model) {
@@ -3579,12 +3609,18 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
         html.push('<option value="' + escapeHtml(p.id + '||' + model.id) + '">' + escapeHtml(label) + '</option>');
       });
     });
-    consoleEls.target.innerHTML = html.join('');
+    var modelOptions = html.join('');
+    consoleEls.target.innerHTML = '<option value="current">跟随当前对话模型</option>' + modelOptions;
     consoleEls.target.value = meta.targetMode === 'custom' && meta.targetProviderId && meta.targetModelId
       ? meta.targetProviderId + '||' + meta.targetModelId
       : 'current';
     if (consoleEls.target.value !== (meta.targetMode === 'custom' ? meta.targetProviderId + '||' + meta.targetModelId : 'current')) {
       consoleEls.target.value = 'current';
+    }
+    if (isV5Mode(meta.memoryMode)) {
+      consoleEls.v5RetrieveModel.innerHTML = '<option value="">跟随归档模型</option>' + modelOptions;
+      consoleEls.v5RetrieveModel.value = meta.v5RetrieveModel;
+      if (consoleEls.v5RetrieveModel.selectedIndex < 0) consoleEls.v5RetrieveModel.value = '';
     }
   }
 
@@ -4113,7 +4149,12 @@ ref 只能引用本轮本篇编号。以下规则优先于旧模板的每块一�
     const eventTab = consoleEls.tabs.querySelector('[data-tab="events"]');
     eventTab.hidden = general;
     eventTab.textContent = isV5Mode(meta.memoryMode) ? '主题文档' : '事件档案';
-    if (isV5Mode(meta.memoryMode)) {
+    const v5 = isV5Mode(meta.memoryMode);
+    modal.querySelector('label[for="ms-max-recall"]').textContent = v5 ? '最多召回主题数' : '最多召回事件索引数';
+    consoleEls.v5RetrieveWindow.closest('.ms-inline').hidden = !v5;
+    consoleEls.v5RetrieveModel.closest('.ms-inline').hidden = !v5;
+    if (v5) {
+      consoleEls.v5RetrieveWindow.value = String(meta.v5RetrieveWindow);
       consoleEls.recentEvents.closest('.ms-inline').hidden = true;
       modal.querySelector('#ms-recent-events-hint').hidden = true;
       setStatus('5.0 主题归档模式');
