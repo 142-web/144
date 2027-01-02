@@ -11603,38 +11603,61 @@
     return null;
   }
 
-  // 只有原始回复末端的单个闭合标签可提交。正文清理与是否提交分开。
-  function readPromptIterTail(text) {
+  function findPromptIterTransportTail(text, streaming) {
+    if (!/<p/i.test(text)) return null;
     var body = splitLeadingThink(text);
-    if (body.inThink) return '';
-    var tags = [...body.answer.matchAll(/<prompt_iter\s*>([\s\S]*?)<\/prompt_iter\s*>/gi)];
-    if (tags.length !== 1) return '';
-    var tag = tags[0];
-    if (/<\/?prompt_iter\b/i.test(tag[1])) return '';
-    var suffix = body.answer.slice(tag.index + tag[0].length);
-    var todo = findTodoTransportTail(suffix, false);
-    if (todo) suffix = suffix.slice(0, todo.start) + suffix.slice(todo.end);
-    // 与既有标题、待办、结束标记的顺序兼容，但不允许夹入正文。
-    if (suffix.replace(/<chat_title\s*>[^<]*<\/chat_title\s*>|<mychat_end\s*\/?\s*>/gi, '').trim()) return '';
-    return tag[1].trim();
+    if (body.inThink) return null;
+    var answer = body.answer;
+    var offset = text.length - answer.length;
+    var tail = answer.trimEnd();
+    // 从原始正文末端向前检查，只跨过其他传输通道，不跨过普通正文。
+    if (streaming) {
+      var partial = /<([a-z_]*\/?)$/i.exec(tail);
+      if (partial && ['chat_title>', 'mychat_end/>'].some(function (tag) {
+        return tag.startsWith(partial[1].toLowerCase());
+      })) tail = tail.slice(0, partial.index).trimEnd();
+      var partialTitle = /<chat_title\s*>[^<]*(?:<(\/?[a-z_]*\s*))?$/i.exec(tail);
+      if (partialTitle && '/chat_title'.startsWith((partialTitle[1] || '').toLowerCase().trimEnd())) {
+        tail = tail.slice(0, partialTitle.index).trimEnd();
+      }
+      var partialTodo = findTodoTransportTail(tail, true);
+      if (partialTodo && !partialTodo.update) tail = tail.slice(0, partialTodo.start).trimEnd();
+    }
+    var other;
+    while ((other = /(?:<chat_title\s*>[^<]*<\/chat_title\s*>|<mychat_end\s*\/?\s*>)$/i.exec(tail)) ||
+        (/<\/todo_update\s*>$/i.test(tail) && (other = findTodoTransportTail(tail, false)))) {
+      tail = tail.slice(0, other.index ?? other.start).trimEnd();
+    }
+    var closedTag = /<prompt_iter\s*>((?:(?!<\/?prompt_iter\b)[\s\S])*)<\/prompt_iter\s*>$/i;
+    var tag = closedTag.exec(tail);
+    var start;
+    var instruction = '';
+    if (tag) {
+      start = tag.index;
+      // 相邻的第二条指令违反单条协议，不提交；中间夹有正文的同名示例不影响末端指令。
+      if (!closedTag.test(tail.slice(0, start).trimEnd())) instruction = tag[1].trim();
+    } else if (streaming) {
+      // 未闭合只暂隐独立行的标签前缀。后续变成正文或最终仍未闭合时恢复。
+      var prefix = /(?:^|[\r\n])[ \t]*(<([a-z_]+)[ \t]*)$/i.exec(tail);
+      var open = /(?:^|[\r\n])[ \t]*(<prompt_iter[ \t]*>[^<\r\n]*(<\/?[a-z_]*[ \t]*)?)$/i.exec(tail);
+      if (open && (!open[2] || '</prompt_iter>'.startsWith(open[2].trimEnd().toLowerCase()))) {
+        start = tail.length - open[1].length;
+      } else if (prefix && 'prompt_iter'.startsWith(prefix[2].toLowerCase())) {
+        start = tail.length - prefix[1].length;
+      } else return null;
+    } else return null;
+    if (answer.includes('```') && scanMarkdownFences(answer).some(function (block) {
+      return start >= block.start && start < block.end;
+    })) return null;
+    return { start:offset + start, end:offset + tail.length, instruction:instruction };
   }
 
-  function stripPromptIterTransport(text, streaming) {
-    text = text.replace(/<prompt_iter\s*>[\s\S]*?<\/prompt_iter\s*>/gi, '')
-      .replace(/<prompt_iter\s*>[\s\S]*$/i, '').replace(/<\/prompt_iter\s*>/gi, '');
-    text = text.replace(/<\/?([a-z_]+)\s*$/i, function (fragment, prefix) {
-      prefix = prefix.toLowerCase();
-      return (streaming || prefix.startsWith('prompt_')) && 'prompt_iter'.startsWith(prefix) ? '' : fragment;
-    });
-    return text;
-  }
-
-  function parseTransportTail(rawText, streaming, skipTodo) {
+  function parseTransportTail(rawText, streaming, skipStructuredTail) {
     var text = String(rawText || '');
     var title = '';
-    var promptIter = readPromptIterTail(text);
-    text = stripPromptIterTransport(text, streaming);
-    var todo = skipTodo ? null : findTodoTransportTail(text, streaming);
+    var iter = skipStructuredTail ? null : findPromptIterTransportTail(text, streaming);
+    if (iter) text = text.slice(0, iter.start) + text.slice(iter.end);
+    var todo = skipStructuredTail ? null : findTodoTransportTail(text, streaming);
     var hasEndTag = false;
     var hasTitle = false;
     if (todo) text = text.slice(0, todo.start) + text.slice(todo.end);
@@ -11649,11 +11672,11 @@
     text = text.replace(/<chat_title\s*>[\s\S]*$/i, '')
       .replace(/<\/?(?:chat_title|mychat_end)(?=[\s/>]|$)[^>]*$/i, '')
       .replace(/<\/?([a-z_]*)\/?\s*$/i, function (fragment, prefix) {
-        return ['chat_title', 'mychat_end'].some(function (tag) {
+        return (streaming || prefix) && ['chat_title', 'mychat_end'].some(function (tag) {
           return tag.startsWith(prefix.toLowerCase());
         }) ? '' : fragment;
       });
-    return { text: text, title: title, todoUpdate: todo && todo.update, hasEndTag: hasEndTag, promptIter: promptIter };
+    return { text: text, title: title, todoUpdate: todo && todo.update, hasEndTag: hasEndTag, promptIter: iter ? iter.instruction : '' };
   }
 
   function stripContinuationLeadingThinking(chunkText) {
@@ -13229,6 +13252,7 @@
         answer = responseMsg.content;
       }
 
+      // 正文已按原始回复解析过；不能因剥去真实尾注而把正文示例再当成尾注。
       responseMsg.content = cleanV4Recall(parseTransportTail(responseMsg.content, false, true).text);
 
       // 仅提交冻结目标；结束或失败都保留用户选择。

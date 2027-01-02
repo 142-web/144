@@ -264,6 +264,10 @@
         const presets = host.getPromptPresets();
         const preset = presets.find(item => item.id === entry.presetId);
         const snapshot = preset?.snapshots?.find(item => item?.id === entry.snapshotId);
+        if (preset && !snapshot) {
+          notify('对应快照已过期被清理', getConfig());
+          return false;
+        }
         if (Array.isArray(snapshot?.modules)) {
           preset.modules = clone(snapshot.modules);
           ok = host.applyPresetWorkbenchChanges(presets) === true;
