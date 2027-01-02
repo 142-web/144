@@ -270,10 +270,7 @@
     const { provider, model } = target;
     const endpoint = host.buildChatUrl(provider.baseUrl);
     const controller = new AbortController();
-    const cancel = () => controller.abort();
-    if (task.signal?.aborted) throw new Error('请求已取消');
-    task.signal?.addEventListener('abort', cancel, { once: true });
-    const timer = setTimeout(cancel, 120000);
+    const timer = setTimeout(() => controller.abort(), 120000);
     try {
       const send = window.MyChatProviders ? window.MyChatProviders.fetch.bind(null, provider) : window.fetch.bind(window);
       const response = await send(endpoint, { method: 'POST', signal: controller.signal,
@@ -288,14 +285,10 @@
       if (choice?.finish_reason === 'length') throw new Error('后台结果已截断');
       return choice?.message?.content;
     } catch (error) {
-      if (task.signal?.aborted) throw new Error('请求已取消');
       if (controller.signal.aborted) throw new Error('后台请求超时');
       if (error.name === 'TypeError' || error.name === 'SyntaxError') throw new Error('后台模型响应无效');
       throw error;
-    } finally {
-      clearTimeout(timer);
-      task.signal?.removeEventListener('abort', cancel);
-    }
+    } finally { clearTimeout(timer); }
   }
 
   async function generateChanges(config, task, modules, request, mode) {
@@ -400,7 +393,7 @@
     return serial(queueKey(queued.presetId, queued.sessionId), () => iterate(queued));
   }
 
-  async function runStandalone(presetId, source, requirement, signal) {
+  async function runStandalone(presetId, source, requirement) {
     if (!nonempty(requirement) || (!presetId && !nonempty(source))) throw new Error('请填提示词和修改要求');
     const preset = presetId ? host.getPromptPresets().find(item => item.id === presetId) : {
       id: makeId(), name: '新提示词预设', snapshots: [], modules: [
@@ -412,9 +405,8 @@
     const request = buildBlockRequest(preset.modules);
     const organize = /整理|精简|去重|归类|合并|重组|重构|规整|重写/.test(requirement);
     const mode = !request.blocks.size ? 'create' : !presetId || organize ? 'organize' : 'patch';
-    const task = { manual: true, signal, evidence: { current: { text: requirement }, history: [] } };
+    const task = { manual: true, evidence: { current: { text: requirement }, history: [] } };
     function checkTarget() {
-      if (signal.aborted) throw new Error('请求已取消');
       if (!presetId) return;
       if (isBlocked(presetId)) throw new Error('请先处理该预设的待审草稿');
       const current = host.getPromptPresets().find(item => item.id === presetId);
@@ -428,9 +420,8 @@
     });
   }
 
-  function resolveStandalone(draft, groupId, accept, signal) {
+  function resolveStandalone(draft, groupId, accept) {
     return serial(queueKey(draft.preset.id), () => {
-      if (signal.aborted) return false;
       const groups = draft.groups.filter(group => pending(group) && (!groupId || group.id === groupId));
       if (!groups.length) return false;
       if (accept) {
@@ -803,30 +794,42 @@
   }
 
   function closeStandalone() {
-    const modal = standalone;
-    standalone = null;
-    modal.controller.abort();
-    modal.overlay.remove();
+    // 只隐藏视图，保留本页请求、状态和未确认的改动。
+    toggleModal(standalone, false);
     manager.card.inert = false;
     manager.standaloneButton.focus();
   }
 
   function openStandalone() {
-    if (standalone) return;
-    const modal = standalone = createModal('psi-standalone-modal', '独立迭代', closeStandalone);
-    const controller = modal.controller = new AbortController();
+    if (!standalone) standalone = createStandalone();
+    manager.card.inert = true;
+    toggleModal(standalone, true);
+    standalone.refreshTargets();
+    standalone.focusCurrent();
+  }
+
+  function createStandalone() {
+    const modal = createModal('psi-standalone-modal', '独立迭代', closeStandalone);
     const body = ui('div', 'psi-body');
     const form = ui('form', 'psi-standalone-form');
     const target = ui('select');
     const targetRow = ui('label', 'psi-field');
     targetRow.append(ui('span', '', '目标预设'), target);
-    target.append(ui('option', '', '粘贴新提示词'));
-    target.options[0].value = '';
-    for (const preset of host.getPromptPresets()) {
-      const option = ui('option', '', preset.name);
-      option.value = preset.id;
-      target.append(option);
-    }
+    modal.refreshTargets = () => {
+      if (target.disabled) return;
+      const selected = target.value;
+      const paste = ui('option', '', '粘贴新提示词');
+      paste.value = '';
+      target.replaceChildren(paste);
+      for (const preset of host.getPromptPresets()) {
+        const option = ui('option', '', preset.name);
+        option.value = preset.id;
+        target.append(option);
+      }
+      target.value = selected;
+      if (target.selectedIndex < 0) target.value = '';
+      syncForm();
+    };
     const source = ui('textarea', 'psi-prompt-input');
     const requirement = ui('textarea', 'psi-prompt-input');
     for (const [input, label] of [[source, '原始提示词'], [requirement, '修改要求']]) {
@@ -860,7 +863,7 @@
       const controls = [...results.querySelectorAll('button, textarea')];
       controls.forEach(control => { control.disabled = true; });
       try {
-        if (await resolveStandalone(draft, groupId, accept, controller.signal) && standalone === modal) {
+        if (await resolveStandalone(draft, groupId, accept)) {
           status.textContent = accept ? '已确认修改' : '已拒绝';
           if (draft.created) {
             if (![...target.options].some(option => option.value === draft.preset.id)) {
@@ -871,7 +874,7 @@
             target.value = draft.preset.id;
           }
           renderReview();
-          (results.querySelector('button') || modal.close).focus({ preventScroll: true });
+          if (!modal.overlay.hidden) (results.querySelector('button') || modal.close).focus({ preventScroll: true });
         }
       } catch (error) { status.textContent = error.message || '修改处理失败'; }
       finally {
@@ -919,23 +922,20 @@
       results.replaceChildren();
       status.textContent = '正在迭代';
       try {
-        const result = await runStandalone(target.value, source.value, requirement.value, controller.signal);
-        if (standalone !== modal) return;
-        draft = result;
+        draft = await runStandalone(target.value, source.value, requirement.value);
         status.textContent = draft.groups.length ? '待确认' : '无变更';
         renderReview();
-        (results.querySelector('button') || modal.close).focus({ preventScroll: true });
+        if (!modal.overlay.hidden) (results.querySelector('button') || modal.close).focus({ preventScroll: true });
       } catch (error) {
-        if (standalone === modal) status.textContent = error.message || '迭代失败';
+        status.textContent = error.message || '迭代失败';
       } finally {
         busy = false;
         syncForm();
       }
     });
     syncForm();
-    manager.card.inert = true;
-    toggleModal(modal, true);
-    target.focus();
+    modal.focusCurrent = () => (results.querySelector('button:not(:disabled)') || (target.disabled ? modal.close : target)).focus();
+    return modal;
   }
 
   function renderDrafts() {
@@ -1094,8 +1094,9 @@
     window.addEventListener('keydown', event => {
       if (!manager || manager.overlay.hidden || event.isComposing) return;
       const editing = promptModal && !promptModal.overlay.hidden;
+      const standaloneOpen = standalone && !standalone.overlay.hidden;
       if (event.key === 'Tab') {
-        const card = (standalone || (editing ? promptModal : manager)).card;
+        const card = (standaloneOpen ? standalone : editing ? promptModal : manager).card;
         const controls = [...card.querySelectorAll('button, input, select, textarea')]
           .filter(node => !node.disabled && !node.closest('[hidden]'));
         const edge = event.shiftKey ? controls.at(0) : controls.at(-1);
@@ -1106,7 +1107,7 @@
       } else if (event.key === 'Escape') {
         event.preventDefault();
         event.stopImmediatePropagation();
-        if (standalone) closeStandalone();
+        if (standaloneOpen) closeStandalone();
         else if (editing) closePrompt();
         else closeManager();
       }
